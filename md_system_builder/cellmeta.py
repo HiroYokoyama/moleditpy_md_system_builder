@@ -106,11 +106,23 @@ class PeriodicCell:
         lattice = np.asarray(data["lattice"], dtype=float)
         if lattice.shape != (3, 3):
             raise ValueError("The cell lattice must be 3 x 3.")
-        origin = data.get("origin") or [0.0, 0.0, 0.0]
-        pbc = data.get("pbc") or [True, True, True]
-        if len(origin) != 3 or len(pbc) != 3:
-            raise ValueError("The cell origin and pbc must have three entries.")
-        return cls(lattice, origin, tuple(bool(v) for v in pbc))
+        try:
+            origin = np.asarray(data.get("origin", [0.0, 0.0, 0.0]), dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("The cell origin must be three numbers.") from exc
+        if origin.shape != (3,) or not np.all(np.isfinite(origin)):
+            raise ValueError("The cell origin must be three numbers.")
+        if "pbc" in data:
+            pbc = data["pbc"]
+            if (
+                not isinstance(pbc, (list, tuple))
+                or len(pbc) != 3
+                or not all(isinstance(v, bool) for v in pbc)
+            ):
+                raise ValueError("The cell pbc must be three booleans.")
+        else:
+            pbc = [True, True, True]
+        return cls(lattice, origin, tuple(pbc))
 
     @classmethod
     def from_json(cls, text: str) -> PeriodicCell:

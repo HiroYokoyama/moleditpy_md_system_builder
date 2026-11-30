@@ -86,6 +86,26 @@ def test_invalid_cells_are_rejected():
         PeriodicCell.from_dict({"lattice": [[1, 0], [0, 1]]})
 
 
+def test_cell_record_boundary_validation():
+    thin = np.diag([1.0, 1.0, 5e-7]).tolist()
+    with pytest.raises(ValueError):
+        PeriodicCell.from_dict({"lattice": thin})
+    ok = PeriodicCell.from_dict({"lattice": np.diag([1.0, 1.0, 2e-6]).tolist()})
+    assert ok.volume == pytest.approx(2e-6)
+    eye = np.eye(3).tolist()
+    for bad in (
+        {"lattice": eye, "pbc": True},
+        {"lattice": eye, "pbc": [1, 1, 1]},
+        {"lattice": eye, "pbc": [True, True]},
+        {"lattice": eye, "pbc": None},
+        {"lattice": eye, "origin": None},
+        {"lattice": eye, "origin": [0.0, 0.0]},
+        {"lattice": eye, "origin": [0.0, 0.0, float("nan")]},
+    ):
+        with pytest.raises(ValueError):
+            PeriodicCell.from_dict(bad)
+
+
 def test_bounding_box_padding_and_cubic():
     xyz = np.array([[0, 0, 0], [4, 2, 1]], dtype=float)
     cell = bounding_box_cell(xyz, 3.0)
