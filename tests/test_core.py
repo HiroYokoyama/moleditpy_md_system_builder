@@ -58,7 +58,8 @@ def min_intermolecular(system):
 def test_cell_json_round_trip_matches_the_suite_format():
     cell = PeriodicCell.from_parameters([10, 11, 12], [80, 85, 95], origin=[1, 2, 3])
     data = json.loads(cell.to_json())
-    assert set(data) == {"lattice", "origin", "pbc"}
+    assert set(data) == {"version", "lattice", "origin", "pbc"}
+    assert data["version"] == 1
     assert data["pbc"] == [True, True, True]
     back = PeriodicCell.from_json(cell.to_json())
     assert np.allclose(back.lattice, cell.lattice, atol=1e-7)
@@ -403,3 +404,13 @@ def test_orthorhombic_impossible_for_general_triclinic():
 def test_tools_need_a_cell():
     with pytest.raises(ValueError, match="no periodic cell"):
         celltools.wrap_atoms(water())
+
+
+@pytest.mark.parametrize("version", [2, "1", 1.0, True, None])
+def test_cell_records_of_other_versions_are_refused(version):
+    data = json.loads(PeriodicCell.from_parameters([10, 10, 10], [90, 90, 90]).to_json())
+    data["version"] = version
+    with pytest.raises(ValueError, match="version"):
+        PeriodicCell.from_json(json.dumps(data))
+    del data["version"]
+    assert PeriodicCell.from_json(json.dumps(data)) is not None
