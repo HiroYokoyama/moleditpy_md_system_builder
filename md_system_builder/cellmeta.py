@@ -20,6 +20,8 @@ import numpy as np
 from .cell_model import cell_vectors, lattice_parameters
 
 PROP = "moleditpy_cell"
+#: Format version of the record; a record without ``version`` is version 1.
+CELL_RECORD_VERSION = 1
 
 
 @dataclass
@@ -91,6 +93,7 @@ class PeriodicCell:
 
     def to_dict(self) -> dict:
         return {
+            "version": CELL_RECORD_VERSION,
             "lattice": [[round(float(v), 8) for v in row] for row in self.lattice],
             "origin": [round(float(v), 8) for v in self.origin],
             "pbc": [bool(v) for v in self.pbc],
@@ -103,6 +106,11 @@ class PeriodicCell:
     def from_dict(cls, data) -> PeriodicCell:
         if not isinstance(data, dict) or "lattice" not in data:
             raise ValueError("A cell record needs a 'lattice'.")
+        version = data.get("version", CELL_RECORD_VERSION)
+        if type(version) is not int or version != CELL_RECORD_VERSION:
+            raise ValueError(
+                f"Unsupported cell record version {version!r}; this plugin reads version 1."
+            )
         lattice = np.asarray(data["lattice"], dtype=float)
         if lattice.shape != (3, 3):
             raise ValueError("The cell lattice must be 3 x 3.")

@@ -7,6 +7,7 @@ reach another plugin's dock.
 from __future__ import annotations
 
 import logging
+from types import SimpleNamespace
 
 from PySide6.QtWidgets import QWidget
 
@@ -22,6 +23,16 @@ def find_cif_viewer_widget(main_window):
     """
     if main_window is None:
         return None
+
+    api = getattr(main_window, "moleditpy_cif_viewer", None)
+    if isinstance(getattr(api, "api_version", None), int) and api.api_version >= 1:
+        # CIF Viewer 2.1.0+: its public API.  None means no structure is shown.
+        try:
+            structure = api.structure()
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - other plugin's failure
+            logger.debug("CIF Viewer API structure() failed: %s", exc)
+            return None
+        return None if structure is None else SimpleNamespace(structure=structure)
 
     def _holder(window):
         if window is None:
