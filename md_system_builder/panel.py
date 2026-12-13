@@ -561,6 +561,7 @@ class BuilderPanel(QWidget):
         if 0 <= row < len(self.components):
             del self.components[row]
             self._refresh_components()
+            self._load_region()
 
     def _refresh_components(self):
         self.comp_table.blockSignals(True)
@@ -641,6 +642,7 @@ class BuilderPanel(QWidget):
             )
         except ValueError as exc:
             self.say(str(exc))
+            self._load_region()
             return
         self._refresh_components()
 
@@ -996,6 +998,10 @@ class BuilderPanel(QWidget):
     def _job_done(self):
         self.progress.setVisible(False)
         self.cancel_button.setVisible(False)
+        if self.job is not None:
+            self.job.wait(2000)
+            self.job.deleteLater()
+            self.job = None
 
     def _on_progress(self, done, total):
         self.progress.setRange(0, max(total, 1))

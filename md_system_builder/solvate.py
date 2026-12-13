@@ -83,6 +83,9 @@ def tile_water(
         solute_grid = CellGrid(cell, solute_cutoff)
         solute_grid.add(solute.xyz)
     water_grid = CellGrid(cell, water_tolerance)
+    # Also guard all-atom (H-H / O-H) clashes at periodic tiling seams.
+    seam_atom_tol = min(float(water_tolerance), 1.45)
+    atom_grid = CellGrid(cell, seam_atom_tol)
 
     tiles = [
         (i, j, k)
@@ -102,7 +105,10 @@ def tile_water(
                 continue
             if water_grid.clashes(mol[:1]):
                 continue
+            if atom_grid.clashes(mol):
+                continue
             water_grid.add(mol[:1])
+            atom_grid.add(mol)
             kept.append(mol)
         if progress is not None:
             progress(n_tile + 1, len(tiles))
@@ -149,12 +155,12 @@ def pack_solvent(
         [comp],
         tolerance=tolerance,
         seed=seed,
-        fixed=None,
+        fixed=solute,
+        centre_fixed=False,
         max_attempts=max_attempts,
         progress=progress,
         cancelled=cancelled,
         allow_partial=True,
-        **({} if solute is None else {"fixed": solute, "centre_fixed": False}),
     )
     system = result.system
     if solute is not None and solute.n_atoms:
@@ -263,8 +269,12 @@ def place_ions(
         waters.subset(kept_atoms) if len(kept_atoms) else System(cell=cell.copy())
     )
 
+    # Pair ion identities with chosen sites without distance-relaxation bias,
+    # while keeping cations first and anions second in the final system.
+    shuffled_sites = list(chosen)
+    rng.shuffle(shuffled_sites)
     ions = []
-    for label, m in zip(wanted, chosen):
+    for label, m in zip(wanted, shuffled_sites):
         element, charge, resname = ION_TABLE[label]
         ions.append(
             System(

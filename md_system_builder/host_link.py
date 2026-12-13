@@ -104,6 +104,20 @@ class CellKeeper:
         except Exception as exc:  # noqa: BLE001
             logger.debug("Could not watch the render window: %s", exc)
 
+    def uninstall(self) -> None:
+        if self._observed is not None and self._observer is not None:
+            try:
+                self._observed.RemoveObserver(self._observer)
+            except Exception:
+                logger.debug("Could not remove render-window observer", exc_info=True)
+        self._observer = None
+        self._observed = None
+
+    def reset(self) -> None:
+        self._last_mol = None
+        self.clear_overlay()
+        self._notify()
+
     def _on_render(self, *_args) -> None:
         if self._scheduled:
             return

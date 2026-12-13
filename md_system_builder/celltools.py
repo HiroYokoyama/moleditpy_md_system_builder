@@ -27,6 +27,8 @@ def centre(system: System, atoms: Sequence[int] | None = None) -> System:
     at the cell centre."""
     cell = _need_cell(system)
     out = system.copy()
+    if system.n_atoms == 0:
+        return out
     idx = (
         np.arange(system.n_atoms)
         if atoms is None or len(atoms) == 0
@@ -142,6 +144,8 @@ def scale(
         return out
     if coordinates != "molecules":
         raise ValueError(f"Unknown coordinate mode {coordinates!r}.")
+    out = unwrap(system)
+    out.cell = new_cell
     for atoms in out.molecules():
         centre_old = out.xyz[atoms].mean(axis=0)
         centre_new = new_cell.to_cartesian(cell.to_fractional(centre_old))
@@ -158,11 +162,20 @@ def orthorhombic_transform(cell: PeriodicCell, max_index: int = 2, tol: float = 
     for row in itertools.product(rng, repeat=3):
         if row == (0, 0, 0):
             continue
+        first_nz = next(v for v in row if v != 0)
+        if first_nz < 0:
+            continue
         vec = np.array(row, dtype=float) @ lattice
         candidates.append((np.linalg.norm(vec), row, vec))
     candidates.sort(key=lambda t: (t[0], sum(abs(v) for v in t[1])))
+    short = list(candidates[:60])
+    seen_rows = {t[1] for t in short}
+    for prim in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+        if prim not in seen_rows:
+            vec = np.array(prim, dtype=float) @ lattice
+            short.append((float(np.linalg.norm(vec)), prim, vec))
+            seen_rows.add(prim)
     best = None
-    short = candidates[:60]
     for (n1, r1, v1), (n2, r2, v2), (n3, r3, v3) in itertools.combinations(short, 3):
         if abs(np.dot(v1, v2)) > tol * n1 * n2:
             continue
@@ -194,21 +207,31 @@ def to_orthorhombic(system: System, max_index: int = 2) -> System:
             f"coefficients up to {max_index} is mutually perpendicular."
         )
     new_lattice = m @ cell.lattice
+    if np.linalg.det(new_lattice) < 0:
+        m = m.copy()
+        m[2] = -m[2]
+        new_lattice = m @ cell.lattice
     n_copies = round(abs(np.linalg.det(m)))
     whole = wrap_molecules(system)
     # Enough translates of the old cell to cover the new one.
     corners = np.array(list(itertools.product((0, 1), repeat=3)), dtype=float) @ m
     lo = np.floor(corners.min(axis=0)).astype(int) - 1
     hi = np.ceil(corners.max(axis=0)).astype(int) + 1
-    new_cell_raw = PeriodicCell(new_lattice, cell.origin)
+    ranges = [range(a, b) if p else (0,) for a, b, p in zip(lo, hi, cell.pbc)]
+    new_pbc = [
+        all(cell.pbc[j] for j in range(3) if m[i, j] != 0) for i in range(3)
+    ]
+    new_cell_raw = PeriodicCell(new_lattice, cell.origin, tuple(new_pbc))
     pieces = []
     for atoms in whole.molecules():
         mol = whole.subset(atoms)
         centre_c = mol.xyz.mean(axis=0)
-        for t in itertools.product(*(range(a, b) for a, b in zip(lo, hi))):
+        for t in itertools.product(*ranges):
             shift = np.array(t, dtype=float) @ cell.lattice
             frac = new_cell_raw.to_fractional(centre_c + shift)
-            if np.all(frac >= -1e-9) and np.all(frac < 1 - 1e-9):
+            if all(
+                (not new_pbc[k]) or (-1e-9 <= frac[k] < 1 - 1e-9) for k in range(3)
+            ):
                 copy = mol.copy()
                 copy.xyz = copy.xyz + shift
                 copy.cell = None
@@ -224,5 +247,5 @@ def to_orthorhombic(system: System, max_index: int = 2) -> System:
     out = concatenate(pieces)
     out.xyz = (out.xyz - cell.origin) @ rot.T
     lengths = np.linalg.norm(new_lattice, axis=1)
-    out.cell = PeriodicCell(np.diag(lengths), np.zeros(3), cell.pbc)
+    out.cell = PeriodicCell(np.diag(lengths), np.zeros(3), tuple(new_pbc))
     return out
