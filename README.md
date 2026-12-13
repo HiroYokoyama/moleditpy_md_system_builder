@@ -2,6 +2,7 @@
 
 [![Python CI](https://github.com/HiroYokoyama/moleditpy_md_system_builder/actions/workflows/test.yml/badge.svg)](https://github.com/HiroYokoyama/moleditpy_md_system_builder/actions/workflows/test.yml)
 [![GitHub tag](https://img.shields.io/github/v/tag/HiroYokoyama/moleditpy_md_system_builder?label=version)](https://github.com/HiroYokoyama/moleditpy_md_system_builder/tags)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25158927.svg)](https://doi.org/10.5281/zenodo.25158927)
 
 A [MoleditPy](https://github.com/HiroYokoyama/python_molecular_editor) plugin that builds
 periodic systems for molecular dynamics: prepare a protein from a PDB file, set the cell,
