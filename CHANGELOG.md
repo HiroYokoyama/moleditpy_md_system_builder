@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.5 — 2026-12-14
+
+Metadata release: added CITATION.cff so Zenodo records list the
+correct author. No code or behaviour changes.
+
 ## 0.3.4 — 2026-12-14
 
 Metadata release: README now carries the Zenodo concept DOI badge
