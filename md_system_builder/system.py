@@ -32,6 +32,7 @@ class System:
     atom_names: list[str] = field(default_factory=list)
     chains: list[str] = field(default_factory=list)
     cell: PeriodicCell | None = None
+    icodes: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         n = len(self.elements)
@@ -45,6 +46,8 @@ class System:
             self.atom_names = default_atom_names(self.elements)
         if len(self.chains) != n:
             self.chains = ["A"] * n
+        if len(self.icodes) != n:
+            self.icodes = [""] * n
 
     # -- basics -----------------------------------------------------------
 
@@ -54,7 +57,7 @@ class System:
 
     @property
     def n_molecules(self) -> int:
-        return int(self.mol_index.max()) + 1 if self.n_atoms else 0
+        return len(np.unique(self.mol_index)) if self.n_atoms else 0
 
     def total_mass(self) -> float:
         return float(sum(atomic_mass(e) for e in self.elements))
@@ -83,11 +86,12 @@ class System:
             list(self.atom_names),
             list(self.chains),
             None if self.cell is None else self.cell.copy(),
+            list(self.icodes),
         )
 
     def subset(self, keep) -> System:
-        """The atoms in ``keep`` (sorted), with bonds and molecule indices renumbered."""
-        keep = np.asarray(sorted(int(i) for i in keep), dtype=int)
+        """The atoms in ``keep`` (sorted, unique), with bonds and molecule indices renumbered."""
+        keep = np.asarray(sorted({int(i) for i in keep}), dtype=int)
         remap = -np.ones(self.n_atoms, dtype=int)
         remap[keep] = np.arange(len(keep))
         bonds = [
@@ -107,6 +111,7 @@ class System:
             [self.atom_names[i] for i in keep],
             [self.chains[i] for i in keep],
             None if self.cell is None else self.cell.copy(),
+            [self.icodes[i] for i in keep],
         )
 
     def residue_counts(self) -> list[tuple[str, int]]:
@@ -142,7 +147,7 @@ def default_atom_names(elements) -> list[str]:
 def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System:
     """Join systems in order; molecule indices and residue numbers continue."""
     elements, xyz, bonds, charges, mol_index = [], [], [], [], []
-    resnames, resnums, names, chains = [], [], [], []
+    resnames, resnums, names, chains, icodes = [], [], [], [], []
     atom_offset = 0
     mol_offset = 0
     res_offset = 0
@@ -153,12 +158,14 @@ def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System
         xyz.append(part.xyz)
         bonds.extend((i + atom_offset, j + atom_offset, o) for i, j, o in part.bonds)
         charges.append(part.charges)
-        mol_index.append(part.mol_index + mol_offset)
+        _, norm_mol = np.unique(part.mol_index, return_inverse=True)
+        mol_index.append(norm_mol.astype(int) + mol_offset)
         resnames.extend(part.resnames)
         # Keep each part's own numbering pattern but never overlap the previous part.
         resnums.append(part.resnums - part.resnums.min() + 1 + res_offset)
         names.extend(part.atom_names)
         chains.extend(part.chains)
+        icodes.extend(part.icodes)
         atom_offset += part.n_atoms
         mol_offset += part.n_molecules
         res_offset = int(resnums[-1].max())
@@ -175,6 +182,7 @@ def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System
         names,
         chains,
         cell,
+        icodes,
     )
 
 
@@ -232,7 +240,7 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
     ]
     mol_index = perceive_molecules(n, bonds)
 
-    resnames, resnums, names, chains = [], [], [], []
+    resnames, resnums, names, chains, icodes = [], [], [], [], []
     have_info = True
     for atom in mol.GetAtoms():
         info = atom.GetPDBResidueInfo()
@@ -245,12 +253,14 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
         resnums.append(int(info.GetResidueNumber()))
         names.append((info.GetName() or "").strip())
         chains.append((info.GetChainId() or "A").strip() or "A")
+        icodes.append((info.GetInsertionCode() or "").strip())
     if not have_info:
         name = (resname or DEFAULT_RESNAME)[:4]
         resnames = [name] * n
         resnums = list(mol_index + 1)
         names = default_atom_names(elements)
         chains = ["A"] * n
+        icodes = [""] * n
     else:
         fixed = default_atom_names(elements)
         names = [nm or fixed[k] for k, nm in enumerate(names)]
@@ -268,6 +278,7 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
         names,
         chains,
         read_cell(mol),
+        icodes,
     )
     return system
 
@@ -297,7 +308,11 @@ def to_rdkit(system: System):
     rw = Chem.RWMol()
     for k, el in enumerate(system.elements):
         symbol = el
-        atom = Chem.Atom(symbol) if _is_rdkit_element(symbol) else Chem.Atom(0)
+        if _is_rdkit_element(symbol):
+            atom = Chem.Atom(symbol)
+        else:
+            atom = Chem.Atom(0)
+            atom.SetProp("custom_symbol", symbol)
         atom.SetFormalCharge(int(system.charges[k]))
         atom.SetNoImplicit(True)
         info = Chem.AtomPDBResidueInfo()
@@ -305,6 +320,8 @@ def to_rdkit(system: System):
         info.SetResidueName(system.resnames[k][:4])
         info.SetResidueNumber(int(system.resnums[k]))
         info.SetChainId(system.chains[k][:1] or "A")
+        if system.icodes[k]:
+            info.SetInsertionCode(system.icodes[k][:1])
         info.SetSerialNumber(k + 1)
         info.SetIsHeteroAtom(system.resnames[k] not in _AMINO_ACIDS)
         atom.SetMonomerInfo(info)

@@ -46,7 +46,7 @@ HISTIDINES = ("HIE", "HID", "HIP")
 
 #: Atom names of other conventions -> Amber names (any residue / one residue).
 ALIASES = {"OT1": "O", "OT2": "OXT", "OC1": "O", "OC2": "OXT", "O1": "O", "O2": "OXT"}
-RESIDUE_ALIASES = {"ILE": {"CD": "CD1"}}
+RESIDUE_ALIASES = {"ILE": {"CD": "CD1"}, "NME": {"CH3": "C"}}
 
 #: Double bonds of each residue (besides the backbone C=O) for a sensible 2D/3D display.
 DOUBLE_BONDS = {
@@ -153,14 +153,21 @@ class _Residue:
     atoms: list[int]
     chain: str
     resnum: int
+    icode: str = ""
 
 
 def _residues(system):
     groups = []
     for k in range(system.n_atoms):
-        key = (system.chains[k], int(system.resnums[k]), system.resnames[k].upper())
+        icode = system.icodes[k] if k < len(system.icodes) else ""
+        key = (
+            system.chains[k],
+            int(system.resnums[k]),
+            icode,
+            system.resnames[k].upper(),
+        )
         if not groups or groups[-1].key != key:
-            groups.append(_Residue(key, key[2], [], key[0], key[1]))
+            groups.append(_Residue(key, key[3], [], key[0], key[1], icode))
         groups[-1].atoms.append(k)
     return groups
 
@@ -197,7 +204,7 @@ class _Builder:
             self.nbr[j].append(i)
         self.index = {n: k for k, n in enumerate(self.names)}
 
-    def place(self, pos, prev_c=None):
+    def place(self, pos, prev_c=None, prev_o=None):
         """Fill ``pos`` (template index -> xyz) for every atom; returns added indices."""
         added = []
         todo = [k for k in range(len(self.names)) if k not in pos]
@@ -206,7 +213,7 @@ class _Builder:
         while todo:
             progress = False
             for k in list(todo):
-                xyz = self._position(k, pos, prev_c)
+                xyz = self._position(k, pos, prev_c, prev_o)
                 if xyz is None:
                     continue
                 pos[k] = xyz
@@ -220,22 +227,59 @@ class _Builder:
                 )
         return added
 
-    def _position(self, k, pos, prev_c):
+    def _position(self, k, pos, prev_c, prev_o=None):
         parents = [p for p in self.nbr[k] if p in pos]
         if not parents:
             return None
         p = parents[0]
+        if self.tname == "NHE" and p == self.head and prev_c is not None:
+            u = pos[p] - prev_c
+            nu = float(np.linalg.norm(u))
+            if nu > 1e-8:
+                u = u / nu
+                w = None
+                if prev_o is not None:
+                    co = prev_o - prev_c
+                    proj = co - float(np.dot(co, u)) * u
+                    nw = float(np.linalg.norm(proj))
+                    if nw > 1e-8:
+                        w = proj / nw
+                if w is None:
+                    ref = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                    w = np.cross(u, ref)
+                    w = w / float(np.linalg.norm(w))
+                placed_hs = [a for a in self.nbr[p] if a != k and a in pos]
+                sign = -1.0 if placed_hs else 1.0
+                return pos[p] + AMIDE_NH * (0.5 * u + sign * (np.sqrt(3.0) / 2.0) * w)
         if self.names[k] == "H" and p == self.head and prev_c is not None:
             ca = self.index.get("CA")
+            if ca is None and self.tname == "NME":
+                ca = self.index.get("C")
             if ca is not None and ca in pos:
                 u = pos[p] - prev_c
                 v = pos[p] - pos[ca]
-                bis = u / np.linalg.norm(u) + v / np.linalg.norm(v)
-                return pos[p] + AMIDE_NH * bis / np.linalg.norm(bis)
-        frame = [p]
-        for a in self.nbr[p]:
-            if a != k and a in pos and len(frame) < 3:
-                frame.append(a)
+                nu, nv = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+                if nu > 1e-8 and nv > 1e-8:
+                    bis = u / nu + v / nv
+                    nb = float(np.linalg.norm(bis))
+                    if nb > 1e-8:
+                        return pos[p] + AMIDE_NH * bis / nb
+        placed_nbrs = [a for a in self.nbr[p] if a != k and a in pos]
+        # Tetrahedral hydrogen with 3 placed neighbors (works for both L- and D-amino acids).
+        if self.elements[k] == "H" and len(placed_nbrs) == 3:
+            vecs = []
+            for a in placed_nbrs:
+                dv = pos[a] - pos[p]
+                nd = float(np.linalg.norm(dv))
+                if nd > 1e-8:
+                    vecs.append(dv / nd)
+            if len(vecs) == 3:
+                direction = -(vecs[0] + vecs[1] + vecs[2])
+                nd = float(np.linalg.norm(direction))
+                if nd > 1e-8:
+                    bond_len = float(np.linalg.norm(self.tpos[k] - self.tpos[p]))
+                    return pos[p] + bond_len * direction / nd
+        frame = [p] + placed_nbrs
         if len(frame) < 3:
             for a in list(frame[1:]):
                 for b in self.nbr[a]:
@@ -301,11 +345,11 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
     report.chains = len(starts)
     linked_next = {id(linked_prev[id(b)]): b for b in protein if id(b) in linked_prev}
 
-    # disulfides
+    # disulfides (exclude explicit CYM thiolates from automatic oxidation to CYX)
     cys = [
         g
         for g in protein
-        if BASE[g.resname] in ("CYS", "CYM") and atom(g, "SG") is not None
+        if BASE[g.resname] == "CYS" and atom(g, "SG") is not None
     ]
     pairs = []
     for i, a in enumerate(cys):
@@ -338,7 +382,8 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
         return histidine
 
     # rebuild residue by residue
-    out_el, out_xyz, out_names, out_res, out_num, out_chain, out_q = (
+    out_el, out_xyz, out_names, out_res, out_num, out_chain, out_q, out_icode = (
+        [],
         [],
         [],
         [],
@@ -352,8 +397,8 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
     placed = {}  # id(residue) -> (builder, {template index: new atom})
     for g in protein:
         base = BASE[g.resname]
-        if base in ("CYS", "CYM"):
-            base = "CYX" if id(g) in partner else ("CYM" if base == "CYM" else "CYS")
+        if base == "CYS":
+            base = "CYX" if (id(g) in partner or g.resname == "CYX") else "CYS"
         elif base in ("HIS", "HID", "HIE", "HIP"):
             base = his_state(g)
             report.histidines[base] = report.histidines.get(base, 0) + 1
@@ -364,10 +409,18 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
                 f"{_label(g)} is a chain of one residue; it cannot be prepared"
             )
         tname = base
-        if first and f"N{base}" in TEMPLATES:
+        if first:
             tname = f"N{base}"
-        elif last and f"C{base}" in TEMPLATES:
+            if tname not in TEMPLATES:
+                raise ProteinError(
+                    f"{_label(g)}: no N-terminal template for {base}"
+                )
+        elif last:
             tname = f"C{base}"
+            if tname not in TEMPLATES:
+                raise ProteinError(
+                    f"{_label(g)}: no C-terminal template for {base}"
+                )
         if tname not in TEMPLATES:
             raise ProteinError(f"{_label(g)}: no template {tname}")
         builder = _Builder(tname)
@@ -381,8 +434,9 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             pos[t] = xyz[k]
         prev = linked_prev.get(id(g))
         prev_c = atom(prev, "C") if prev is not None else None
+        prev_o = atom(prev, "O") if prev is not None else None
         try:
-            added = builder.place(pos, prev_c)
+            added = builder.place(pos, prev_c, prev_o)
         except ProteinError as exc:
             raise ProteinError(f"{_label(g)}: {exc}") from exc
         for t in added:
@@ -410,6 +464,7 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             out_num.append(g.resnum)
             out_chain.append(g.chain)
             out_q.append(formal.get(name, 0))
+            out_icode.append(g.icode)
             k = heavy[id(g)].get(name)
             if k is not None:
                 new_index[k] = mapping[t]
@@ -462,6 +517,7 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             out_num.append(int(system.resnums[k]))
             out_chain.append(system.chains[k])
             out_q.append(int(system.charges[k]))
+            out_icode.append(system.icodes[k] if k < len(system.icodes) else "")
             report.net_charge += int(system.charges[k])
     protein_atoms = {k for g in protein for k in g.atoms}
     for i, j, order in system.bonds:
@@ -482,5 +538,6 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
         out_names,
         out_chain,
         system.cell.copy() if system.cell is not None else None,
+        out_icode,
     )
     return result, report

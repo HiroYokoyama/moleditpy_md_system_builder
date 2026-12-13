@@ -34,6 +34,8 @@ class PeriodicCell:
         self.lattice = np.asarray(self.lattice, dtype=float).reshape(3, 3)
         self.origin = np.asarray(self.origin, dtype=float).reshape(3)
         self.pbc = tuple(bool(v) for v in self.pbc)
+        if len(self.pbc) != 3:
+            raise ValueError("pbc must have three booleans.")
         if not np.all(np.isfinite(self.lattice)) or not np.all(
             np.isfinite(self.origin)
         ):
@@ -71,7 +73,16 @@ class PeriodicCell:
 
     def is_orthorhombic(self, tol: float = 1e-4) -> bool:
         off = self.lattice - np.diag(np.diag(self.lattice))
-        return bool(np.all(np.abs(off) < tol))
+        return bool(np.all(np.abs(off) < tol) and np.all(np.diag(self.lattice) > 0))
+
+    def _is_orthogonal(self, tol: float = 1e-8) -> bool:
+        norms = np.linalg.norm(self.lattice, axis=1)
+        a, b, c = self.lattice
+        return (
+            abs(float(np.dot(a, b))) <= tol * norms[0] * norms[1]
+            and abs(float(np.dot(a, c))) <= tol * norms[0] * norms[2]
+            and abs(float(np.dot(b, c))) <= tol * norms[1] * norms[2]
+        )
 
     def to_fractional(self, xyz) -> np.ndarray:
         xyz = np.asarray(xyz, dtype=float)
@@ -84,10 +95,23 @@ class PeriodicCell:
     def minimum_image(self, delta) -> np.ndarray:
         """Shift Cartesian difference vectors to their nearest periodic image."""
         delta = np.asarray(delta, dtype=float)
+        one_d = delta.ndim == 1
         frac = np.linalg.solve(self.lattice.T, delta.T).T
         mask = np.array(self.pbc, dtype=float)
-        frac -= np.round(frac) * mask
-        return frac @ self.lattice
+        frac = frac - np.round(frac) * mask
+        if self._is_orthogonal() or not any(self.pbc):
+            return frac @ self.lattice
+        # General triclinic / hexagonal Wigner-Seitz search over adjacent shifts.
+        frac_2d = frac.reshape(-1, 3)
+        axes = [(-1, 0, 1) if p else (0,) for p in self.pbc]
+        shifts = np.array(
+            [(i, j, k) for i in axes[0] for j in axes[1] for k in axes[2]],
+            dtype=float,
+        )
+        cand = (frac_2d[:, None, :] + shifts[None, :, :]) @ self.lattice
+        best_idx = np.argmin(np.einsum("nsi,nsi->ns", cand, cand), axis=1)
+        out = cand[np.arange(len(frac_2d)), best_idx]
+        return out[0] if one_d else out.reshape(delta.shape)
 
     # -- serialisation ----------------------------------------------------
 

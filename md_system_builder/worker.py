@@ -64,6 +64,8 @@ class Job(QObject):
         ):
             signal.connect(target)
             signal.connect(self._thread.quit)
+        self._thread.finished.connect(self._runner.deleteLater)
+        self._thread.finished.connect(self._thread.deleteLater)
 
     def start(self):
         self._thread.start()

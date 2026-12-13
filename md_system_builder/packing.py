@@ -70,11 +70,11 @@ class Region:
             and self.radius <= 0
         ):
             raise ValueError("The sphere radius must be positive.")
-        if (
-            self.kind in (REGION_INSIDE_SLAB, REGION_OUTSIDE_SLAB)
-            and self.high <= self.low
-        ):
-            raise ValueError("The slab needs high > low.")
+        if self.kind in (REGION_INSIDE_SLAB, REGION_OUTSIDE_SLAB):
+            if self.axis not in (0, 1, 2):
+                raise ValueError("The slab axis must be 0, 1, or 2.")
+            if self.high <= self.low:
+                raise ValueError("The slab needs high > low.")
 
     def satisfied(self, xyz: np.ndarray, cell: PeriodicCell) -> bool:
         if self.kind == REGION_BOX:
@@ -83,7 +83,12 @@ class Region:
             centre = (
                 cell.centre if self.centre is None else np.asarray(self.centre, float)
             )
-            d = np.sqrt(((xyz - centre) ** 2).sum(axis=1))
+            delta = (
+                cell.minimum_image(xyz - centre)
+                if self.kind == REGION_OUTSIDE_SPHERE
+                else (xyz - centre)
+            )
+            d = np.sqrt((delta * delta).sum(axis=1))
             if self.kind == REGION_INSIDE_SPHERE:
                 return bool(np.all(d <= self.radius))
             return bool(np.all(d >= self.radius))
@@ -163,11 +168,21 @@ def count_for_density(density_g_cm3: float, volume_a3: float, molar_mass: float)
 
 def mixture_counts(density_g_cm3, volume_a3, components, fractions) -> list[int]:
     """Counts that give ``density`` with molecule-number ``fractions`` (normalised)."""
+    if not components:
+        return []
     fractions = np.asarray(fractions, dtype=float)
+    if len(fractions) != len(components):
+        raise ValueError("fractions must have the same length as components.")
+    if np.any(fractions < 0):
+        raise ValueError("Mole fractions cannot be negative.")
     if fractions.sum() <= 0:
         raise ValueError("Give at least one positive mole fraction.")
+    if density_g_cm3 <= 0 or volume_a3 <= 0:
+        return [0] * len(components)
     fractions = fractions / fractions.sum()
     mean_mass = float(sum(f * c.mass for f, c in zip(fractions, components)))
+    if mean_mass <= 0:
+        return [0] * len(components)
     total = density_g_cm3 * volume_a3 * AVOGADRO_A3 / mean_mass
     return [round(total * f) for f in fractions]
 
@@ -260,10 +275,14 @@ class CellGrid:
 
     def clashes(self, xyz, cutoff: float | None = None) -> bool:
         xyz = np.asarray(xyz, dtype=float).reshape(-1, 3)
-        idx = self.neighbours(xyz)
+        limit = self.cutoff if cutoff is None else float(cutoff)
+        if limit > self.cutoff:
+            # Expand search when caller asks for a larger cutoff than bin size.
+            idx = np.arange(self._count, dtype=int)
+        else:
+            idx = self.neighbours(xyz)
         if len(idx) == 0:
             return False
-        limit = self.cutoff if cutoff is None else float(cutoff)
         delta = self.xyz[idx][None, :, :] - xyz[:, None, :]
         delta = self.cell.minimum_image(delta.reshape(-1, 3))
         return bool(np.any((delta * delta).sum(axis=1) < limit * limit))

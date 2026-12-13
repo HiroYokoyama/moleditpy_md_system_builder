@@ -10,7 +10,7 @@ import logging
 import os
 
 PLUGIN_NAME = "MD System Builder"
-PLUGIN_VERSION = "0.3.1"
+PLUGIN_VERSION = "0.3.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Build periodic MD systems: set the cell, pack molecules (Packmol-like), solvate "
@@ -90,9 +90,15 @@ def _show_panel():
         mw.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
         context.register_window(WINDOW_ID, dock)
         _keeper.set_overlay(bool(current_settings.get("overlay", True)))
-        app_quit = getattr(mw, "destroyed", None)
-        if app_quit is not None:
-            app_quit.connect(lambda *_: _shutdown(panel))
+        from PySide6.QtWidgets import QApplication
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(lambda *_: _shutdown(panel))
+        else:
+            app_quit = getattr(mw, "destroyed", None)
+            if app_quit is not None:
+                app_quit.connect(lambda *_: _shutdown(panel))
     _panel_opened = True
     dock.show()
     dock.raise_()
@@ -101,6 +107,8 @@ def _show_panel():
 def _shutdown(panel):
     try:
         panel.shutdown()
+        if _keeper is not None:
+            _keeper.uninstall()
         _save_settings(current_settings)
     except Exception:
         logger.debug("Ignored error", exc_info=True)
@@ -138,6 +146,7 @@ def initialize(context):
 
     def handle_reset():
         _keeper.remember_for_load(None)
+        _keeper.reset()
 
     context.register_save_handler(save_state)
     context.register_load_handler(load_state)
