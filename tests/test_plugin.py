@@ -26,7 +26,7 @@ def metadata():
 def test_metadata():
     meta = metadata()
     assert meta["PLUGIN_NAME"] == "MD System Builder"
-    assert meta["PLUGIN_VERSION"] == "0.3.5"
+    assert meta["PLUGIN_VERSION"] == "0.3.6"
     assert meta["PLUGIN_AUTHOR"] == "HiroYokoyama"
     assert meta["PLUGIN_CATEGORY"] == "Utility"
     assert meta["PLUGIN_LICENSE"] == "LGPL-3.0-or-later"
@@ -115,4 +115,66 @@ def test_panel_builds_and_round_trips_settings(qapp):
     assert panel.components[0].region.kind == "inside_sphere"
     panel.solvent_mode.setCurrentIndex(0)
     assert not panel.solvent_smiles.isEnabled()
+    panel.shutdown()
+
+
+def _panel(ctx, **kwargs):
+    from md_system_builder.host_link import CellKeeper
+    from md_system_builder.panel import BuilderPanel, default_settings
+
+    return BuilderPanel(ctx, CellKeeper(ctx), default_settings(), **kwargs)
+
+
+def test_a_cell_set_on_a_generator_preview_is_not_undone_by_the_next_generator(qapp):
+    """The preview keeps the molecule it was expanded from; an edited one must not."""
+    Chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Chem import AllChem
+
+    from md_system_builder import cell_preview
+    from md_system_builder.cellmeta import read_cell
+
+    source = Chem.AddHs(Chem.MolFromSmiles("O"))
+    AllChem.EmbedMolecule(source, randomSeed=1)
+    preview = Chem.Mol(source)
+    preview.SetProp(cell_preview.PREVIEW_MOLECULE_PROP, "1")
+    assert cell_preview.store_source_molecule(preview, source)
+    ctx = FakeContext()
+    ctx.current_molecule = preview
+    ctx.push_undo_checkpoint = lambda: None
+    panel = _panel(ctx)
+    panel.box_centre.setChecked(False)
+    panel.set_box()
+    result = ctx.current_molecule
+    assert read_cell(result).volume == pytest.approx(27000)
+    assert not result.HasProp(cell_preview.PREVIEW_MOLECULE_PROP)
+    assert cell_preview.stored_source_molecule(result) is None
+    panel.shutdown()
+
+
+def test_cell_of_an_unexpanded_crystal_is_reported(qapp):
+    from types import SimpleNamespace
+
+    Chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Chem import AllChem
+
+    from md_system_builder.panel import BOX_CIF
+
+    atom = SimpleNamespace(label="Na1", element="Na", fract=(0.0, 0.0, 0.0), occupancy=1.0)
+    structure = SimpleNamespace(
+        name="nacl", lattice=[[5.6, 0, 0], [0, 5.6, 0], [0, 0, 5.6]], atoms=(atom,),
+        cell_lengths=(5.6, 5.6, 5.6), cell_angles=(90.0, 90.0, 90.0),
+        space_group="F m -3 m", is_asymmetric_unit_only=True,
+    )
+    ctx = FakeContext()
+    ctx.current_molecule = Chem.AddHs(Chem.MolFromSmiles("O"))
+    AllChem.EmbedMolecule(ctx.current_molecule, randomSeed=1)
+    ctx.push_undo_checkpoint = lambda: None
+    panel = _panel(ctx, get_cif_viewer=lambda: SimpleNamespace(structure=structure))
+    panel.box_mode.setCurrentText(BOX_CIF)
+    panel.set_box()
+    assert "only the asymmetric unit" in panel.status.text()
+    structure.is_asymmetric_unit_only = False
+    panel.set_box()
+    assert "Cell set" in panel.status.text()
+    assert "asymmetric" not in panel.status.text()
     panel.shutdown()
