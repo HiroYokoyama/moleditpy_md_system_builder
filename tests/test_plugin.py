@@ -178,3 +178,28 @@ def test_cell_of_an_unexpanded_crystal_is_reported(qapp):
     assert "Cell set" in panel.status.text()
     assert "asymmetric" not in panel.status.text()
     panel.shutdown()
+
+
+def test_a_new_box_keeps_the_warning_of_an_incomplete_crystal(qapp):
+    import json
+
+    Chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Chem import AllChem
+
+    from md_system_builder.cellmeta import PROP
+
+    mol = Chem.AddHs(Chem.MolFromSmiles("O"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    lattice = [[9, 0, 0], [0, 9, 0], [0, 0, 9]]
+    mol.SetProp(PROP, json.dumps({"lattice": lattice, "incomplete": True}))
+    ctx = FakeContext()
+    ctx.current_molecule = mol
+    ctx.push_undo_checkpoint = lambda: None
+    panel = _panel(ctx)
+    panel.refresh()
+    assert "asymmetric unit" in panel.cell_label.text()
+    panel.tool_wrap_atoms()
+    panel.set_box()
+    record = json.loads(ctx.current_molecule.GetProp(PROP))
+    assert record["lattice"][0][0] == 30 and record["incomplete"] is True
+    panel.shutdown()

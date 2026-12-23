@@ -40,7 +40,13 @@ from PySide6.QtWidgets import (
 )
 
 from . import celltools, molio, packing, protein, solvate
-from .cellmeta import PeriodicCell, bounding_box_cell, read_cell, write_cell
+from .cellmeta import (
+    PeriodicCell,
+    bounding_box_cell,
+    merge_notes,
+    read_cell,
+    write_cell,
+)
 from .host_link import (
     LSV_HOST_LINK_LIMIT,
     LSV_SWITCH_THRESHOLD,
@@ -54,6 +60,7 @@ logger = logging.getLogger(__name__)
 
 TITLE = "MD System Builder"
 
+INCOMPLETE = "the crystal is only its asymmetric unit, atoms are missing"
 BOX_LENGTHS = "Lengths and angles"
 BOX_VECTORS = "Cell vectors"
 BOX_PADDING = "Bounding box + padding"
@@ -1050,6 +1057,11 @@ class BuilderPanel(QWidget):
             conf = new.GetConformer()
             for k, (x, y, z) in enumerate(np.asarray(xyz, dtype=float)):
                 conf.SetAtomPosition(k, Point3D(float(x), float(y), float(z)))
+        old = read_cell(mol)
+        if cell is not None and old is not None:
+            # Another box does not bring the missing atoms back.
+            cell = cell.copy()
+            cell.notes = merge_notes(old.notes, cell.notes)
         write_cell(new, cell)
         self.context.current_molecule = new
         self.keeper.checkpoint()
@@ -1062,6 +1074,8 @@ class BuilderPanel(QWidget):
         note = getattr(system, "note", "")
         counts = ", ".join(f"{c} {name}" for name, c in system.residue_counts())
         summary = f"{label}: {n} atoms ({counts})" + (f"; {note}" if note else "")
+        if system.notes.get("incomplete"):
+            summary += "; " + INCOMPLETE
         lsv = large_system_viewer_installed(self.context.get_main_window())
         if self.write_file_check.isChecked() or n > self.threshold_spin.value():
             fmt = self.format_combo.currentText()
@@ -1126,6 +1140,7 @@ class BuilderPanel(QWidget):
         self.cell_label.setText(
             f"Current molecule: {atoms} atoms. "
             + ("Cell: " + cell.describe() if cell is not None else "No cell.")
+            + (f" Warning: {INCOMPLETE}." if cell is not None and "incomplete" in cell.notes else "")
         )
 
     def say(self, text):

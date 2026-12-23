@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .cellmeta import PeriodicCell, read_cell, write_cell
+from .cellmeta import SITE_PROPERTIES, PeriodicCell, merge_notes, read_cell, write_cell
 from .elements import atomic_mass
 
 # Residue names this plugin gives to molecules without one.
@@ -33,6 +33,10 @@ class System:
     chains: list[str] = field(default_factory=list)
     cell: PeriodicCell | None = None
     icodes: list[str] = field(default_factory=list)
+    #: What a crystal lacks (PeriodicCell.notes); kept when the cell is replaced.
+    notes: dict = field(default_factory=dict)
+    #: Per atom, the SITE_PROPERTIES it carries.
+    site_notes: list[dict] = field(default_factory=list)
 
     def __post_init__(self):
         n = len(self.elements)
@@ -48,6 +52,8 @@ class System:
             self.chains = ["A"] * n
         if len(self.icodes) != n:
             self.icodes = [""] * n
+        if len(self.site_notes) != n:
+            self.site_notes = [{} for _ in range(n)]
 
     # -- basics -----------------------------------------------------------
 
@@ -87,6 +93,8 @@ class System:
             list(self.chains),
             None if self.cell is None else self.cell.copy(),
             list(self.icodes),
+            dict(self.notes),
+            list(self.site_notes),
         )
 
     def subset(self, keep) -> System:
@@ -112,6 +120,8 @@ class System:
             [self.chains[i] for i in keep],
             None if self.cell is None else self.cell.copy(),
             [self.icodes[i] for i in keep],
+            dict(self.notes),
+            [self.site_notes[i] for i in keep],
         )
 
     def residue_counts(self) -> list[tuple[str, int]]:
@@ -147,7 +157,7 @@ def default_atom_names(elements) -> list[str]:
 def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System:
     """Join systems in order; molecule indices and residue numbers continue."""
     elements, xyz, bonds, charges, mol_index = [], [], [], [], []
-    resnames, resnums, names, chains, icodes = [], [], [], [], []
+    resnames, resnums, names, chains, icodes, site_notes = [], [], [], [], [], []
     atom_offset = 0
     mol_offset = 0
     res_offset = 0
@@ -166,6 +176,7 @@ def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System
         names.extend(part.atom_names)
         chains.extend(part.chains)
         icodes.extend(part.icodes)
+        site_notes.extend(part.site_notes)
         atom_offset += part.n_atoms
         mol_offset += part.n_molecules
         res_offset = int(resnums[-1].max())
@@ -183,6 +194,8 @@ def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System
         chains,
         cell,
         icodes,
+        merge_notes(*(part.notes for part in parts if part.n_atoms)),
+        site_notes,
     )
 
 
@@ -267,6 +280,7 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
         if resname:
             resnames = [resname[:4]] * n
 
+    cell = read_cell(mol)
     system = System(
         elements,
         xyz,
@@ -277,8 +291,13 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
         np.asarray(resnums, dtype=int),
         names,
         chains,
-        read_cell(mol),
+        cell,
         icodes,
+        {} if cell is None else dict(cell.notes),
+        [
+            {name: atom.GetProp(name) for name in SITE_PROPERTIES if atom.HasProp(name)}
+            for atom in mol.GetAtoms()
+        ],
     )
     return system
 
@@ -315,6 +334,8 @@ def to_rdkit(system: System):
             atom.SetProp("custom_symbol", symbol)
         atom.SetFormalCharge(int(system.charges[k]))
         atom.SetNoImplicit(True)
+        for name, value in system.site_notes[k].items():
+            atom.SetProp(name, value)
         info = Chem.AtomPDBResidueInfo()
         info.SetName(_pdb_atom_name(system.atom_names[k], el))
         info.SetResidueName(system.resnames[k][:4])
@@ -345,7 +366,11 @@ def to_rdkit(system: System):
     for k, (x, y, z) in enumerate(system.xyz):
         conf.SetAtomPosition(k, Point3D(float(x), float(y), float(z)))
     mol.AddConformer(conf, assignId=True)
-    write_cell(mol, system.cell)
+    cell = system.cell
+    if cell is not None:
+        cell = cell.copy()
+        cell.notes = dict(system.notes)
+    write_cell(mol, cell)
     return mol
 
 

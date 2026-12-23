@@ -17,11 +17,36 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .cell_model import cell_vectors, lattice_parameters
+from .cell_model import (
+    OCCUPANCY_PROPERTY,
+    SITE_LABEL_PROPERTY,
+    cell_vectors,
+    lattice_parameters,
+)
 
 PROP = "moleditpy_cell"
 #: Format version of the record; a record without ``version`` is version 1.
 CELL_RECORD_VERSION = 1
+#: What the CIF said about a site, kept on the atoms of a previewed crystal.
+SITE_PROPERTIES = (OCCUPANCY_PROPERTY, SITE_LABEL_PROPERTY)
+
+
+def crystal_notes(data: dict) -> dict:
+    """The optional record keys that say what is missing from a crystal."""
+    notes = {key: True for key in ("incomplete", "expansion_off") if data.get(key) is True}
+    vacancies = data.get("vacancies")
+    if type(vacancies) is int and vacancies > 0:
+        notes["vacancies"] = vacancies
+    return notes
+
+
+def merge_notes(*several: dict) -> dict:
+    """Notes of structures put together: a warning on one of them stays."""
+    merged = {}
+    for notes in several:
+        for key, value in notes.items():
+            merged[key] = max(value, merged.get(key, value))
+    return merged
 
 
 @dataclass
@@ -29,6 +54,7 @@ class PeriodicCell:
     lattice: np.ndarray
     origin: np.ndarray = field(default_factory=lambda: np.zeros(3))
     pbc: tuple[bool, bool, bool] = (True, True, True)
+    notes: dict = field(default_factory=dict)  # see crystal_notes
 
     def __post_init__(self):
         self.lattice = np.asarray(self.lattice, dtype=float).reshape(3, 3)
@@ -121,6 +147,7 @@ class PeriodicCell:
             "lattice": [[round(float(v), 8) for v in row] for row in self.lattice],
             "origin": [round(float(v), 8) for v in self.origin],
             "pbc": [bool(v) for v in self.pbc],
+            **self.notes,
         }
 
     def to_json(self) -> str:
@@ -154,7 +181,7 @@ class PeriodicCell:
                 raise ValueError("The cell pbc must be three booleans.")
         else:
             pbc = [True, True, True]
-        return cls(lattice, origin, tuple(pbc))
+        return cls(lattice, origin, tuple(pbc), crystal_notes(data))
 
     @classmethod
     def from_json(cls, text: str) -> PeriodicCell:
@@ -176,7 +203,9 @@ class PeriodicCell:
         )
 
     def copy(self) -> PeriodicCell:
-        return PeriodicCell(self.lattice.copy(), self.origin.copy(), self.pbc)
+        return PeriodicCell(
+            self.lattice.copy(), self.origin.copy(), self.pbc, dict(self.notes)
+        )
 
     def describe(self) -> str:
         (a, b, c), (al, be, ga) = self.parameters
