@@ -131,3 +131,39 @@ def test_xyz_extended_comment(tmp_path):
     assert 'pbc="T T T"' in text
     with pytest.raises(ValueError):
         molio.write_system(sys_, str(tmp_path / "x.cif"))
+
+
+def test_crystal_warnings_pass_through_the_tools():
+    import json
+
+    import numpy as np
+    from rdkit import Chem
+
+    from md_system_builder import celltools, packing
+    from md_system_builder.cellmeta import PROP, PeriodicCell
+    from md_system_builder.system import from_rdkit, to_rdkit
+
+    mol = Chem.RWMol()
+    mol.AddAtom(Chem.Atom("Na"))
+    mol.AddAtom(Chem.Atom("Cl"))
+    conformer = Chem.Conformer(2)
+    conformer.SetAtomPosition(1, (2.8, 0.0, 0.0))
+    mol.AddConformer(conformer)
+    mol.GetAtomWithIdx(1).SetProp("moleditpy_occupancy", "0.5")
+    lattice = (np.eye(3) * 5.6).tolist()
+    mol.SetProp(PROP, json.dumps({"lattice": lattice, "incomplete": True, "vacancies": 2}))
+    system = from_rdkit(mol)
+
+    def read(result):
+        out = to_rdkit(result)
+        record = json.loads(out.GetProp(PROP))
+        partial = [a.GetSymbol() for a in out.GetAtoms() if a.HasProp("moleditpy_occupancy")]
+        return record.get("incomplete"), record.get("vacancies"), partial
+
+    assert read(celltools.wrap_atoms(system)) == (True, 2, ["Cl"])
+    assert read(celltools.centre(system)) == (True, 2, ["Cl"])
+    assert read(celltools.scale(system, (2, 2, 2))) == (True, 2, ["Cl"])
+    assert read(celltools.supercell(system, (2, 1, 1))) == (True, 4, ["Cl", "Cl"])
+    box = PeriodicCell.from_lengths([30, 30, 30])
+    packed = packing.pack(box, [packing.Component(system, 2, "NACL")], tolerance=2.0, seed=1)
+    assert read(packed.system) == (True, 2, ["Cl", "Cl"])

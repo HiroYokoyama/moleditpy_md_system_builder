@@ -539,5 +539,6 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
         out_chain,
         system.cell.copy() if system.cell is not None else None,
         out_icode,
+        dict(system.notes),
     )
     return result, report

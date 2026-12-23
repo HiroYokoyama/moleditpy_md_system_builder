@@ -90,6 +90,12 @@ def unwrap(system: System) -> System:
     return out
 
 
+def _count_vacancies(system: System, copies: int) -> None:
+    """The vacancies of ``copies`` cells instead of one."""
+    if "vacancies" in system.notes:
+        system.notes["vacancies"] *= copies
+
+
 def supercell(system: System, repeats: Sequence[int]) -> System:
     """n_a x n_b x n_c copies; copies of the same molecule stay together in the atom
     order (all copies of molecule 1, then molecule 2, ...) so identical molecules
@@ -116,6 +122,7 @@ def supercell(system: System, repeats: Sequence[int]) -> System:
         cell.lattice * np.array(reps, dtype=float)[:, None], cell.origin, cell.pbc
     )
     out = concatenate(pieces, cell=new_cell)
+    _count_vacancies(out, int(np.prod(reps)))
     return out
 
 
@@ -245,6 +252,7 @@ def to_orthorhombic(system: System, max_index: int = 2) -> System:
     axes = new_lattice / np.linalg.norm(new_lattice, axis=1)[:, None]
     rot = axes  # rows are the new unit axes; xyz @ rot.T gives coordinates on them
     out = concatenate(pieces)
+    _count_vacancies(out, n_copies)
     out.xyz = (out.xyz - cell.origin) @ rot.T
     lengths = np.linalg.norm(new_lattice, axis=1)
     out.cell = PeriodicCell(np.diag(lengths), np.zeros(3), tuple(new_pbc))
