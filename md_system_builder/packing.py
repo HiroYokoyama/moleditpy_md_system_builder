@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .cellmeta import PeriodicCell
+from .celltools import touches_own_image
 from .elements import atomic_mass
 from .system import System, concatenate
 
@@ -353,6 +354,10 @@ def pack(
         placed = 0
         tpl = comp.template
         copies = []
+        # The template is centred, so twice the largest radius bounds its length.
+        length = 2.0 * float(np.sqrt((tpl.xyz**2).sum(axis=1).max()))
+        may_wrap = length + tolerance > float(cell.widths.min())
+        only_images = True
         for _ in range(comp.count):
             if cancelled is not None and cancelled():
                 raise Cancelled("Cancelled.")
@@ -363,7 +368,11 @@ def pack(
                 centre = comp.region.sample_centre(rng, cell)
                 xyz = tpl.xyz @ rot.T + centre
                 if not comp.region.satisfied(xyz, cell):
+                    only_images = False
                     continue
+                if may_wrap and touches_own_image(xyz, cell, tolerance):
+                    continue
+                only_images = False
                 if grid.clashes(xyz):
                     continue
                 if fixed_grid is not grid and fixed_grid.clashes(xyz):
@@ -377,6 +386,12 @@ def pack(
             if not ok:
                 if allow_partial:
                     break
+                if only_images:
+                    raise PackingError(
+                        f"{comp.name} ({length:.1f} A long) does not fit into the cell: "
+                        f"it comes within {tolerance:.2f} A of its own periodic image "
+                        "in every orientation tried. Enlarge the cell."
+                    )
                 raise PackingError(
                     f"Placed {placed} of {comp.count} copies of {comp.name} "
                     f"({done} of {total} molecules in all) before {max_attempts} "

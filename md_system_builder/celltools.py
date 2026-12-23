@@ -90,6 +90,77 @@ def unwrap(system: System) -> System:
     return out
 
 
+def _bond_vectors(system: System, cell: PeriodicCell):
+    """(bonds [M, 2], bond vectors as drawn, True where a bond is cut by the cell)."""
+    bonds = np.array([(i, j) for i, j, _ in system.bonds], dtype=int).reshape(-1, 2)
+    delta = system.xyz[bonds[:, 1]] - system.xyz[bonds[:, 0]]
+    if not len(bonds):
+        return bonds, delta, np.zeros(0, dtype=bool)
+    moved = np.linalg.norm(delta - cell.minimum_image(delta), axis=1)
+    return bonds, delta, moved > 1e-3
+
+
+def whole(system: System) -> System:
+    """Molecules cut at the faces of the cell made whole, before the cell changes.
+
+    A network bonded to its own images (a crystal) has no whole form: it is left alone.
+    """
+    if system.cell is None:
+        return system
+    bonds, _, cut = _bond_vectors(system, system.cell)
+    if not cut.any():
+        return system
+    out = unwrap(system)
+    _, _, still_cut = _bond_vectors(out, system.cell)
+    networks = np.unique(system.mol_index[bonds[still_cut, 0]])
+    keep = np.isin(system.mol_index, networks)
+    out.xyz[keep] = system.xyz[keep]
+    return out
+
+
+def touches_own_image(xyz, cell: PeriodicCell, distance: float) -> bool:
+    """True when some atom is closer than ``distance`` to a periodic image of the set."""
+    xyz = np.asarray(xyz, dtype=float).reshape(-1, 3)
+    frac = cell.to_fractional(xyz)
+    extent = np.ptp(frac, axis=0)
+    margin = distance / cell.widths
+    reach = [
+        min(int(np.floor(e + m)), 3) if p else 0
+        for e, m, p in zip(extent, margin, cell.pbc)
+    ]
+    for shift in itertools.product(*(range(-r, r + 1) for r in reach)):
+        if shift <= (0, 0, 0):
+            continue  # the opposite shift finds the same pairs
+        image = xyz + np.array(shift, dtype=float) @ cell.lattice
+        near = np.all(xyz > image.min(axis=0) - distance, axis=1)
+        near &= np.all(xyz < image.max(axis=0) + distance, axis=1)
+        a = xyz[near]
+        if not len(a):
+            continue
+        near = np.all(image > a.min(axis=0) - distance, axis=1)
+        near &= np.all(image < a.max(axis=0) + distance, axis=1)
+        b = image[near]
+        for start in range(0, len(a), 500):
+            d = a[start : start + 500, None, :] - b[None, :, :]
+            if np.any(np.einsum("ijk,ijk->ij", d, d) < distance * distance):
+                return True
+    return False
+
+
+def overlapping_molecules(
+    system: System, cell: PeriodicCell, distance: float
+) -> list[np.ndarray]:
+    """Molecules of ``system`` that come too close to their own images in ``cell``."""
+    bonds, _, cut = _bond_vectors(system, cell)
+    networks = set(system.mol_index[bonds[cut, 0]].tolist())
+    return [
+        atoms
+        for atoms in system.molecules()
+        if int(system.mol_index[atoms[0]]) not in networks
+        and touches_own_image(system.xyz[atoms], cell, distance)
+    ]
+
+
 def _count_vacancies(system: System, copies: int) -> None:
     """The vacancies of ``copies`` cells instead of one."""
     if "vacancies" in system.notes:
@@ -99,13 +170,15 @@ def _count_vacancies(system: System, copies: int) -> None:
 def supercell(system: System, repeats: Sequence[int]) -> System:
     """n_a x n_b x n_c copies; copies of the same molecule stay together in the atom
     order (all copies of molecule 1, then molecule 2, ...) so identical molecules
-    remain consecutive and can be counted."""
+    remain consecutive and can be counted.  Molecules cut at the faces are made whole
+    first: in the larger cell their halves would be too far apart to be joined."""
     cell = _need_cell(system)
     reps = [int(r) for r in repeats]
     if len(reps) != 3 or min(reps) < 1:
         raise ValueError("Repeats must be three positive integers.")
     if np.prod(reps) > 1000:
         raise ValueError("At most 1000 copies.")
+    system = whole(system)
     shifts = [
         np.array(t, dtype=float) @ cell.lattice
         for t in itertools.product(range(reps[0]), range(reps[1]), range(reps[2]))

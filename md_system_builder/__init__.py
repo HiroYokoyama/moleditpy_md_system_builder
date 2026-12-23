@@ -10,7 +10,7 @@ import logging
 import os
 
 PLUGIN_NAME = "MD System Builder"
-PLUGIN_VERSION = "0.3.7"
+PLUGIN_VERSION = "0.3.8"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Build periodic MD systems: set the cell, pack molecules (Packmol-like), solvate "
@@ -145,6 +145,10 @@ def initialize(context):
         _keeper.remember_for_load(data)
 
     def handle_reset():
+        dock = context.get_window(WINDOW_ID) if _panel_opened else None
+        panel = dock.widget() if dock is not None else None
+        if panel is not None:
+            panel.drop_job()
         _keeper.remember_for_load(None)
         _keeper.reset()
 

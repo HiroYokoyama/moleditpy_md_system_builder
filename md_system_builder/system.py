@@ -9,6 +9,7 @@ more than once.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -145,17 +146,44 @@ def _fill(values, n, default, dtype):
     return arr
 
 
+# Name endings after the numbers run out, such as 0A0; no L or R, as in Cl and Br.
+_NAME_CHARACTERS = "0123456789ABCDEFGHIJKMNOPQSTUVWXYZ"
+
+
 def default_atom_names(elements) -> list[str]:
+    """Element and number (C1, C2, ...), at most four characters and not repeated."""
     counts = {}
     names = []
     for el in elements:
         counts[el] = counts.get(el, 0) + 1
-        names.append(f"{el}{counts[el]}"[:4])
+        names.append((el + _name_ending(counts[el], 4 - len(el)))[:4])
     return names
 
 
+def _name_ending(count: int, width: int) -> str:
+    if count < 10**width:
+        return str(count)
+    endings = _LONG_ENDINGS.get(width)
+    if endings is None:
+        endings = [
+            "".join(ending)
+            for ending in itertools.product("0123456789", *[_NAME_CHARACTERS] * (width - 1))
+            if not "".join(ending).isdigit()
+        ]
+        _LONG_ENDINGS[width] = endings
+    if not endings:
+        return str(count)[:width]
+    return endings[(count - 10**width) % len(endings)]
+
+
+_LONG_ENDINGS = {}
+
+
 def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System:
-    """Join systems in order; molecule indices and residue numbers continue."""
+    """Join systems in order; molecule indices and residue numbers continue.
+
+    The first part keeps its residue numbers (unless some are below 1).
+    """
     elements, xyz, bonds, charges, mol_index = [], [], [], [], []
     resnames, resnums, names, chains, icodes, site_notes = [], [], [], [], [], []
     atom_offset = 0
@@ -172,7 +200,9 @@ def concatenate(parts: list[System], cell: PeriodicCell | None = None) -> System
         mol_index.append(norm_mol.astype(int) + mol_offset)
         resnames.extend(part.resnames)
         # Keep each part's own numbering pattern but never overlap the previous part.
-        resnums.append(part.resnums - part.resnums.min() + 1 + res_offset)
+        lowest = int(part.resnums.min())
+        shift = 0 if not resnums and lowest >= 1 else 1 - lowest + res_offset
+        resnums.append(part.resnums + shift)
         names.extend(part.atom_names)
         chains.extend(part.chains)
         icodes.extend(part.icodes)
@@ -224,11 +254,45 @@ def perceive_molecules(n_atoms: int, bonds) -> np.ndarray:
 # ---------------------------------------------------------------------------
 
 
+def _residue_infos(mol) -> list:
+    """Residue info per atom, taken from a bonded neighbour where an atom has none."""
+    infos = [atom.GetPDBResidueInfo() for atom in mol.GetAtoms()]
+    queue = [k for k, info in enumerate(infos) if info is not None]
+    if len(queue) == len(infos):
+        return infos
+    for k in queue:  # grows while it is read
+        for neighbour in mol.GetAtomWithIdx(k).GetNeighbors():
+            other = neighbour.GetIdx()
+            if infos[other] is None:
+                infos[other] = infos[k]
+                queue.append(other)
+    return infos
+
+
+def _name_unnamed_atoms(elements, names, residues) -> None:
+    """Give empty atom names a default that is free in their residue."""
+    used = {}
+    for name, residue in zip(names, residues):
+        used.setdefault(residue, set()).add(name)
+    counts = {}
+    for k, name in enumerate(names):
+        while not name:
+            key = (residues[k], elements[k])
+            counts[key] = counts.get(key, 0) + 1
+            name = elements[k] + _name_ending(counts[key], 4 - len(elements[k]))
+            name = name[:4]
+            if name in used[residues[k]] and counts[key] < 10000:
+                name = ""
+        used[residues[k]].add(name)
+        names[k] = name
+
+
 def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
     """System from an RDKit molecule (needs a conformer).
 
-    Residue data comes from the atoms' PDB residue info when present; otherwise each
-    connected fragment is one molecule named ``resname`` (or ``MOL``).
+    Residue data comes from the atoms' PDB residue info when present; an atom without it
+    joins the residue it is bonded to. Without any, each connected fragment is one
+    molecule named ``resname`` (or ``MOL``).
     """
     if mol is None or mol.GetNumAtoms() == 0:
         raise ValueError("The molecule has no atoms.")
@@ -254,17 +318,23 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
     mol_index = perceive_molecules(n, bonds)
 
     resnames, resnums, names, chains, icodes = [], [], [], [], []
-    have_info = True
-    for atom in mol.GetAtoms():
-        info = atom.GetPDBResidueInfo()
-        if info is None:
-            have_info = False
-            break
+    infos = _residue_infos(mol)
+    have_info = any(info is not None for info in infos)
+    last_number = max((i.GetResidueNumber() for i in infos if i is not None), default=0)
+    for k, info in enumerate(infos if have_info else ()):
+        if info is None:  # a molecule of which no atom has residue data
+            resnames.append(resname or DEFAULT_RESNAME)
+            resnums.append(last_number + 1 + int(mol_index[k]))
+            names.append("")
+            chains.append("A")
+            icodes.append("")
+            continue
         resnames.append(
             (info.GetResidueName() or DEFAULT_RESNAME).strip() or DEFAULT_RESNAME
         )
         resnums.append(int(info.GetResidueNumber()))
-        names.append((info.GetName() or "").strip())
+        own = mol.GetAtomWithIdx(k).GetPDBResidueInfo() is not None
+        names.append((info.GetName() or "").strip() if own else "")
         chains.append((info.GetChainId() or "A").strip() or "A")
         icodes.append((info.GetInsertionCode() or "").strip())
     if not have_info:
@@ -275,8 +345,7 @@ def from_rdkit(mol, resname: str | None = None, conf_id: int = -1) -> System:
         chains = ["A"] * n
         icodes = [""] * n
     else:
-        fixed = default_atom_names(elements)
-        names = [nm or fixed[k] for k, nm in enumerate(names)]
+        _name_unnamed_atoms(elements, names, list(zip(chains, resnums, icodes)))
         if resname:
             resnames = [resname[:4]] * n
 
