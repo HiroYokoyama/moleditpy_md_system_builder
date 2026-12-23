@@ -7,9 +7,9 @@ import pytest
 
 pytest.importorskip("rdkit")
 
-from md_system_builder import molio, packing, solvate  # noqa: E402
-from md_system_builder.cellmeta import PeriodicCell  # noqa: E402
-from md_system_builder.system import System  # noqa: E402
+from md_system_builder import molio, packing, solvate
+from md_system_builder.cellmeta import PeriodicCell
+from md_system_builder.system import System
 
 
 def _closest(cell, first, second):
