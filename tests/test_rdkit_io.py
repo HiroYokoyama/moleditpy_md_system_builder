@@ -167,3 +167,46 @@ def test_crystal_warnings_pass_through_the_tools():
     box = PeriodicCell.from_lengths([30, 30, 30])
     packed = packing.pack(box, [packing.Component(system, 2, "NACL")], tolerance=2.0, seed=1)
     assert read(packed.system) == (True, 2, ["Cl", "Cl"])
+
+
+def test_atoms_without_residue_data_join_their_neighbours():
+    mol = Chem.AddHs(Chem.MolFromSequence("AG"))
+    mol = Chem.RWMol(mol)
+    lone = mol.AddAtom(Chem.Atom("O"))
+    mol = mol.GetMol()
+    mol.AddConformer(Chem.Conformer(mol.GetNumAtoms()))
+    with_data = [a.GetPDBResidueInfo() is not None for a in mol.GetAtoms()]
+    assert not all(with_data) and any(with_data)
+    system = from_rdkit(mol)
+    for atom in mol.GetAtoms():
+        k = atom.GetIdx()
+        if atom.GetSymbol() == "H" and k != lone:
+            heavy = atom.GetNeighbors()[0].GetIdx()
+            assert system.resnames[k] == system.resnames[heavy] in ("ALA", "GLY")
+            assert system.resnums[k] == system.resnums[heavy]
+    assert system.resnames[lone] == "MOL" and system.resnums[lone] > 2
+    for number in (1, 2):
+        names = [
+            name for name, r in zip(system.atom_names, system.resnums) if r == number
+        ]
+        assert "" not in names and len(set(names)) == len(names)
+
+
+def test_molecules_without_their_hydrogens_are_recognised():
+    methanol = molio.from_smiles("CO")
+    assert not molio.lacks_hydrogens(methanol)
+    assert molio.lacks_hydrogens(methanol.subset([0, 1]))
+    assert not molio.lacks_hydrogens(molio.from_smiles("C(Cl)(Cl)(Cl)Cl"))
+    assert not molio.lacks_hydrogens(molio.from_smiles("O=C=O"))
+
+
+def test_gro_box_is_reduced_as_gromacs_requires():
+    system = small_system()
+    system.cell = PeriodicCell.from_parameters([100, 80, 150], [90, 115, 90])
+    line = [float(v) for v in molio.gro_text(system).splitlines()[-1].split()]
+    ax, by, cz, _ay, _az, bx, _bz, cx, cy = line
+    assert abs(bx) <= ax / 2 and abs(cx) <= ax / 2 and abs(cy) <= by / 2
+    written = np.array([[ax, 0, 0], [bx, by, 0], [cx, cy, cz]]) * 10
+    steps = written @ np.linalg.inv(system.cell.lattice)
+    assert np.allclose(steps, np.round(steps), atol=1e-4)  # the same lattice
+    assert ax * by * cz * 1000 == pytest.approx(system.cell.volume, rel=1e-4)

@@ -76,6 +76,17 @@ def from_file(path: str, name: str = "") -> System:
     return from_rdkit(mol, resname=name or (None if ext == ".pdb" else default))
 
 
+def lacks_hydrogens(system: System) -> bool:
+    """True for a molecule without any hydrogen whose carbons have open valences."""
+    if "H" in system.elements or "D" in system.elements:
+        return False
+    valence = np.zeros(system.n_atoms)
+    for i, j, order in system.bonds:
+        valence[i] += order
+        valence[j] += order
+    return any(e == "C" and v < 3.9 for e, v in zip(system.elements, valence))
+
+
 # ---------------------------------------------------------------------------
 # writers
 # ---------------------------------------------------------------------------
@@ -192,8 +203,23 @@ def write_gro(
         handle.write(gro_text(system, title))
 
 
+def _reduced_vectors(lattice: np.ndarray) -> np.ndarray:
+    """The same lattice with b_x, c_x within half of a_x and c_y within half of b_y."""
+    a, b, c = lattice.copy()
+    c -= _whole_steps(c[1] / b[1]) * b
+    c -= _whole_steps(c[0] / a[0]) * a
+    b -= _whole_steps(b[0] / a[0]) * a
+    return np.array([a, b, c])
+
+
+def _whole_steps(ratio: float) -> int:
+    """Lattice vectors to take off; exactly half (a hexagonal cell) needs none."""
+    return 0 if abs(ratio) <= 0.5 + 1e-6 else round(ratio)
+
+
 def gro_text(system: System, title: str = "MoleditPy MD System Builder") -> str:
-    """GROMACS .gro (nm).  Triclinic boxes are written in GROMACS' lower-triangular form."""
+    """GROMACS .gro (nm).  Triclinic boxes are written in GROMACS' lower-triangular
+    form, with the skew that GROMACS allows (an equivalent cell, same coordinates)."""
     lines = [title, f"{system.n_atoms:5d}"]
     xyz = system.xyz
     box_line = "   0.00000   0.00000   0.00000"
@@ -201,7 +227,7 @@ def gro_text(system: System, title: str = "MoleditPy MD System Builder") -> str:
         rh = _right_handed_cell(system.cell)
         standard = PeriodicCell.from_parameters(*rh.parameters)
         xyz = rh.to_fractional(system.xyz) @ standard.lattice
-        a, b, c = standard.lattice / 10.0
+        a, b, c = _reduced_vectors(standard.lattice) / 10.0
         if rh.is_orthorhombic() or np.allclose(
             [a[1], a[2], b[2], b[0], c[0], c[1]], 0, atol=1e-6
         ):

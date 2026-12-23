@@ -26,7 +26,7 @@ def metadata():
 def test_metadata():
     meta = metadata()
     assert meta["PLUGIN_NAME"] == "MD System Builder"
-    assert meta["PLUGIN_VERSION"] == "0.3.7"
+    assert meta["PLUGIN_VERSION"] == "0.3.8"
     assert meta["PLUGIN_AUTHOR"] == "HiroYokoyama"
     assert meta["PLUGIN_CATEGORY"] == "Utility"
     assert meta["PLUGIN_LICENSE"] == "LGPL-3.0-or-later"
@@ -203,3 +203,174 @@ def test_a_new_box_keeps_the_warning_of_an_incomplete_crystal(qapp):
     record = json.loads(ctx.current_molecule.GetProp(PROP))
     assert record["lattice"][0][0] == 30 and record["incomplete"] is True
     panel.shutdown()
+
+
+def _water_box_mol(cell, shift=(-0.3, 5.0, 5.0), wrapped=True):
+    from md_system_builder import celltools, solvate
+    from md_system_builder.system import to_rdkit
+
+    system = solvate.water_template()
+    system.xyz = system.xyz + shift
+    system.cell = cell
+    return to_rdkit(celltools.wrap_atoms(system) if wrapped else system)
+
+
+def _bonds(mol):
+    import numpy as np
+
+    xyz = mol.GetConformer().GetPositions()
+    return [
+        float(np.linalg.norm(xyz[b.GetBeginAtomIdx()] - xyz[b.GetEndAtomIdx()]))
+        for b in mol.GetBonds()
+    ]
+
+
+@pytest.fixture
+def boxed(qapp, monkeypatch):
+    """(context, panel, questions asked); questions are answered with No."""
+    pytest.importorskip("rdkit")
+    from PySide6.QtWidgets import QMessageBox
+
+    from md_system_builder import panel as panel_module
+
+    asked = []
+
+    def question(_parent, _title, text, *_args):
+        asked.append(text)
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(panel_module.QMessageBox, "question", question)
+    ctx = FakeContext()
+    ctx.push_undo_checkpoint = lambda: None
+    ctx.clear_canvas = lambda push_to_undo=False: None
+    ctx.enter_3d_viewer_mode = ctx.reset_3d_camera = lambda: None
+    panel = _panel(ctx)
+    yield ctx, panel, asked
+    panel.shutdown()
+
+
+def test_a_new_cell_joins_the_molecules_cut_by_the_old_one(boxed):
+    from md_system_builder.cellmeta import PeriodicCell
+
+    ctx, panel, asked = boxed
+    ctx.current_molecule = _water_box_mol(PeriodicCell.from_lengths([10, 10, 10]))
+    assert max(_bonds(ctx.current_molecule)) > 5
+    panel.set_box()
+    assert max(_bonds(ctx.current_molecule)) < 1.1
+    assert asked == []
+
+
+def test_a_cell_too_small_for_the_molecule_is_asked_about(boxed):
+    Chem = pytest.importorskip("rdkit.Chem")
+    from rdkit.Chem import AllChem
+
+    from md_system_builder.cellmeta import read_cell
+
+    ctx, panel, asked = boxed
+    mol = Chem.AddHs(Chem.MolFromSmiles("CCCCCCCCCC"))
+    AllChem.EmbedMolecule(mol, randomSeed=1)
+    ctx.current_molecule = mol
+    for spin in panel.len_spins:
+        spin.setValue(6.0)
+    panel.set_box()
+    assert len(asked) == 1 and "periodic images" in asked[0]
+    assert read_cell(ctx.current_molecule) is None  # No: unchanged
+
+
+def test_reading_a_rotated_cell_switches_to_its_vectors(boxed):
+    import numpy as np
+
+    from md_system_builder.cellmeta import PeriodicCell, read_cell
+    from md_system_builder.panel import BOX_LENGTHS, BOX_VECTORS
+
+    ctx, panel, _asked = boxed
+    panel.box_centre.setChecked(False)
+    cell = PeriodicCell([[0, 12, 0], [-14, 0, 0], [0, 0, 16]], origin=[1, 2, 3])
+    ctx.current_molecule = _water_box_mol(cell, wrapped=False)
+    panel.read_current_cell()
+    assert panel.box_mode.currentText() == BOX_VECTORS
+    panel.set_box()
+    again = read_cell(ctx.current_molecule)
+    assert np.allclose(again.lattice, cell.lattice)
+    assert np.allclose(again.origin, cell.origin)
+    panel.box_mode.setCurrentText(BOX_LENGTHS)
+    ctx.current_molecule = _water_box_mol(PeriodicCell.from_lengths([12, 14, 16]))
+    panel.read_current_cell()
+    assert panel.box_mode.currentText() == BOX_LENGTHS
+
+
+def test_orthorhombic_conversion_keeps_atoms_with_their_coordinates(boxed):
+    import numpy as np
+
+    from md_system_builder.cellmeta import PeriodicCell
+    from md_system_builder.system import System, to_rdkit
+
+    ctx, panel, _asked = boxed
+    # Two molecules with alternating atoms in a cell turned about z.
+    turn = np.array([[0.6, 0.8, 0], [-0.8, 0.6, 0], [0, 0, 1.0]])
+    system = System(
+        ["C", "N", "O", "F"],
+        np.array([[2, 2, 2], [7, 7, 7], [3.2, 2, 2], [8.3, 7, 7]]) @ turn,
+        [(0, 2, 1.0), (1, 3, 1.0)],
+        cell=PeriodicCell(np.diag([10.0, 11.0, 12.0]) @ turn),
+    )
+    ctx.current_molecule = to_rdkit(system)
+    panel.tool_orthorhombic()
+    mol = ctx.current_molecule
+    lengths = {
+        frozenset((b.GetBeginAtom().GetSymbol(), b.GetEndAtom().GetSymbol())): d
+        for b, d in zip(mol.GetBonds(), _bonds(mol))
+    }
+    assert lengths[frozenset("CO")] == pytest.approx(1.2)
+    assert lengths[frozenset("NF")] == pytest.approx(1.3)
+
+
+def test_a_component_without_hydrogens_is_reported(boxed, monkeypatch):
+    from md_system_builder import molio
+
+    _ctx, panel, _asked = boxed
+    errors = []
+    monkeypatch.setattr(panel, "error", errors.append)
+    methanol = molio.from_smiles("CO", name="MOH")
+    panel._add_component(methanol, "MOH")
+    assert errors == []
+    panel._add_component(methanol.subset([0, 1]), "MOH")
+    assert "no hydrogen" in errors[0]
+
+
+def _wait(qapp, panel):
+    import time
+
+    end = time.time() + 20
+    while panel.job is not None and time.time() < end:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert panel.job is None
+
+
+def test_a_job_result_does_not_replace_another_molecule(boxed, qapp):
+    from md_system_builder.cellmeta import PeriodicCell
+
+    ctx, panel, asked = boxed
+    cell = PeriodicCell.from_lengths([10, 10, 10])
+    ctx.current_molecule = _water_box_mol(cell)
+    panel.tool_supercell()
+    other = _water_box_mol(cell, shift=(5.0, 5.0, 5.0))
+    ctx.current_molecule = other
+    _wait(qapp, panel)
+    assert len(asked) == 1 and ctx.current_molecule is other
+    panel.tool_supercell()  # nothing changed meanwhile: no question
+    _wait(qapp, panel)
+    assert len(asked) == 1 and ctx.current_molecule.GetNumAtoms() == 24
+
+
+def test_closing_the_document_drops_the_running_job(boxed, qapp):
+    from md_system_builder.cellmeta import PeriodicCell
+
+    ctx, panel, asked = boxed
+    ctx.current_molecule = _water_box_mol(PeriodicCell.from_lengths([10, 10, 10]))
+    panel.tool_supercell()
+    ctx.current_molecule = None
+    panel.drop_job()
+    _wait(qapp, panel)
+    assert ctx.current_molecule is None and asked == []

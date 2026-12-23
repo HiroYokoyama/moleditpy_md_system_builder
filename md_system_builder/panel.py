@@ -63,6 +63,7 @@ TITLE = "MD System Builder"
 INCOMPLETE = "the crystal is only its asymmetric unit, atoms are missing"
 BOX_LENGTHS = "Lengths and angles"
 BOX_VECTORS = "Cell vectors"
+IMAGE_DISTANCE = 2.0  # A; a molecule closer than this to its own image does not fit
 BOX_PADDING = "Bounding box + padding"
 BOX_CIF = "From the CIF Viewer panel"
 
@@ -98,7 +99,19 @@ def default_settings() -> dict:
         "histidine": "HIE",
         "remove_water": True,
         "remove_other": False,
+        "mse_as_met": False,
     }
+
+
+def _fingerprint(mol):
+    """Atoms and coordinates of a molecule, to see whether it was changed; or None."""
+    if mol is None or not mol.GetNumAtoms():
+        return None
+    positions = b""
+    if mol.GetNumConformers():
+        positions = np.round(mol.GetConformer().GetPositions(), 3) + 0.0
+        positions = positions.tobytes()
+    return tuple(atom.GetAtomicNum() for atom in mol.GetAtoms()), positions
 
 
 def _spin(lo, hi, value, decimals=3, step=0.1, suffix=""):
@@ -131,7 +144,10 @@ class BuilderPanel(QWidget):
         self.components: list[packing.Component] = []
         self.job: Job | None = None
         self._job_label = ""
+        self._job_source = None
+        self._job_dropped = False
         self._deliver_after = None
+        self._cell_read: PeriodicCell | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
@@ -234,6 +250,12 @@ class BuilderPanel(QWidget):
             "their own (Force Field Builder uses Sage for them)."
         )
         form.addRow(self.remove_other_check)
+        self.mse_check = QCheckBox("Read selenomethionine (MSE) as methionine")
+        self.mse_check.setToolTip(
+            "Selenium becomes sulfur at the same position. Without this, a protein "
+            "with MSE residues cannot be prepared."
+        )
+        form.addRow(self.mse_check)
         layout.addWidget(box)
         run = QPushButton("Prepare Protein")
         run.clicked.connect(self.run_protein)
@@ -260,11 +282,12 @@ class BuilderPanel(QWidget):
         histidine = self.histidine_combo.currentData()
         remove_water = self.remove_water_check.isChecked()
         remove_other = self.remove_other_check.isChecked()
+        mse_as_met = self.mse_check.isChecked()
         self.protein_report.setText("")
 
         def job(progress, cancelled):
             result, report = protein.prepare(
-                source, histidine, remove_water, remove_other
+                source, histidine, remove_water, remove_other, mse_as_met
             )
             result.note = " ".join(report.lines())
             result.report_lines = report.lines()
@@ -350,9 +373,12 @@ class BuilderPanel(QWidget):
                 [s.value() for s in self.len_spins], [s.value() for s in self.ang_spins]
             )
         if mode == BOX_VECTORS:
-            return PeriodicCell(
-                np.array([[s.value() for s in row] for row in self.vec_spins])
-            )
+            lattice = np.array([[s.value() for s in row] for row in self.vec_spins])
+            read = self._cell_read
+            if read is not None and np.allclose(lattice, read.lattice, atol=1e-3):
+                # Unchanged since it was read: with its corner and all its digits.
+                return read.copy()
+            return PeriodicCell(lattice)
         if mode == BOX_PADDING:
             if xyz is None:
                 raise ValueError("There is no molecule to measure.")
@@ -389,14 +415,33 @@ class BuilderPanel(QWidget):
         for i in range(3):
             for j in range(3):
                 self.vec_spins[i][j].setValue(float(cell.lattice[i, j]))
+        self._cell_read = cell.copy()
+        standard = PeriodicCell.from_parameters(*cell.parameters)
+        if self.box_mode.currentText() == BOX_LENGTHS and not (
+            np.allclose(cell.lattice, standard.lattice, atol=1e-3)
+            and np.allclose(cell.origin, 0.0, atol=1e-3)
+        ):
+            self.box_mode.setCurrentText(BOX_VECTORS)
+            self.say(
+                "Read as three vectors: lengths and angles alone would lose the "
+                "direction of the vectors or the corner of this cell."
+            )
 
     def set_box(self):
         mol = self.current_mol()
         try:
             if mol is None or mol.GetNumConformers() == 0:
                 raise ValueError("Build or load a 3D molecule first.")
-            xyz = np.array(mol.GetConformer().GetPositions())
-            cell = self.box_cell(xyz)
+            system = from_rdkit(mol)
+            old = system.cell
+            joined = celltools.whole(system)
+            cell = self.box_cell(joined.xyz)
+            if old is None or not self._same_box(old, cell):
+                system = joined
+                if not self._accept_overlap(system, cell):
+                    self.say("The cell was not changed.")
+                    return
+            xyz = system.xyz
             if (
                 self.box_mode.currentText() != BOX_PADDING
                 and self.box_centre.isChecked()
@@ -406,6 +451,26 @@ class BuilderPanel(QWidget):
             self.error(str(exc))
             return
         self.apply_in_place(xyz, cell, "Cell set: " + cell.describe() + "." + self.box_note)
+
+    @staticmethod
+    def _same_box(first: PeriodicCell, second: PeriodicCell) -> bool:
+        return np.allclose(first.lattice, second.lattice, atol=1e-3)
+
+    def _accept_overlap(self, system: System, cell: PeriodicCell) -> bool:
+        """Ask before a molecule is put into a cell that is too small for it."""
+        found = celltools.overlapping_molecules(system, cell, IMAGE_DISTANCE)
+        if not found:
+            return True
+        names = sorted({system.resnames[int(atoms[0])] for atoms in found})
+        answer = QMessageBox.question(
+            self,
+            TITLE,
+            f"{len(found)} molecule(s) ({', '.join(names[:5])}) come within "
+            f"{IMAGE_DISTANCE:.1f} A of their own periodic images in this cell "
+            f"({cell.describe()}): the cell is too small for them.\n\n"
+            "Use it anyway? This is right only for a periodic crystal or polymer.",
+        )
+        return answer == QMessageBox.StandardButton.Yes
 
     def clear_box(self):
         mol = self.current_mol()
@@ -527,6 +592,12 @@ class BuilderPanel(QWidget):
         self.components.append(comp)
         self._refresh_components()
         self.comp_table.selectRow(len(self.components) - 1)
+        if molio.lacks_hydrogens(template):
+            self.error(
+                f"{name} has no hydrogen atoms, but its carbon atoms seem to need them. "
+                "It is packed as it is, and its mass, counts from a density and the "
+                "force field will be wrong. Add the hydrogens first."
+            )
 
     def add_current_component(self):
         mol = self.current_mol()
@@ -682,6 +753,11 @@ class BuilderPanel(QWidget):
                         "There is no current molecule to keep as the solute."
                     )
                 fixed = from_rdkit(mol)
+                if fixed.cell is None or not self._same_box(fixed.cell, cell):
+                    fixed = celltools.whole(fixed)
+                    if not self._accept_overlap(fixed, cell):
+                        self.say("Nothing was packed.")
+                        return
             comps = [
                 packing.Component(c.template, c.count, c.name, c.region)
                 for c in self.components
@@ -793,6 +869,8 @@ class BuilderPanel(QWidget):
         try:
             solute = from_rdkit(mol) if mol is not None and mol.GetNumAtoms() else None
             mode = self.solv_box_mode.currentText()
+            if solute is not None and mode != SOLV_BOX_CELL:
+                solute = celltools.whole(solute)
             if mode == SOLV_BOX_CELL:
                 cell = self.keeper.current_cell()
                 if cell is None:
@@ -809,6 +887,9 @@ class BuilderPanel(QWidget):
                 cell = PeriodicCell.from_lengths([s.value() for s in self.solv_lengths])
                 if solute is not None:
                     solute.xyz = solute.xyz - solute.xyz.mean(axis=0) + cell.centre
+                    if not self._accept_overlap(solute, cell):
+                        self.say("Nothing was solvated.")
+                        return
             water = self.solvent_mode.currentText() == SOLVENT_WATER
             solvent = None
             if not water:
@@ -968,10 +1049,17 @@ class BuilderPanel(QWidget):
         except ValueError as exc:
             self.error(str(exc))
             return
-        self.start_job(
-            f"Supercell {reps[0]}x{reps[1]}x{reps[2]}",
-            lambda p, c: celltools.supercell(system, reps),
-        )
+
+        def job(progress, cancelled):
+            result = celltools.supercell(system, reps)
+            if any(len(np.unique(system.resnums[m])) > 1 for m in system.molecules()):
+                result.note = (
+                    "the residue numbers continue after the first copy of the first "
+                    "molecule"
+                )
+            return result
+
+        self.start_job(f"Supercell {reps[0]}x{reps[1]}x{reps[2]}", job)
 
     def tool_orthorhombic(self):
         try:
@@ -980,7 +1068,9 @@ class BuilderPanel(QWidget):
         except ValueError as exc:
             self.error(str(exc))
             return
-        if result.n_atoms == system.n_atoms:
+        # The result is ordered molecule by molecule.
+        same_order = bool(np.all(np.diff(system.mol_index) >= 0))
+        if result.n_atoms == system.n_atoms and same_order:
             self.apply_in_place(
                 result.xyz, result.cell, "Orthorhombic cell: " + result.cell.describe()
             )
@@ -996,6 +1086,8 @@ class BuilderPanel(QWidget):
             self.error("Another job is still running.")
             return
         self._job_label = label
+        self._job_source = _fingerprint(self.current_mol())
+        self._job_dropped = False
         self.job = Job(job, self)
         self.job.progress.connect(self._on_progress)
         self.job.finished.connect(self._on_finished)
@@ -1009,6 +1101,12 @@ class BuilderPanel(QWidget):
 
     def cancel_job(self):
         if self.job is not None:
+            self.job.cancel()
+
+    def drop_job(self):
+        """Cancel the running job and ignore its result: the document was closed."""
+        if self.job is not None:
+            self._job_dropped = True
             self.job.cancel()
 
     def _job_done(self):
@@ -1025,10 +1123,13 @@ class BuilderPanel(QWidget):
 
     def _on_finished(self, system):
         self._job_done()
+        if self._job_dropped:
+            self.say("Cancelled.")
+            return
         lines = getattr(system, "report_lines", None)
         if lines:
             self.protein_report.setText("\n".join(lines))
-        self.deliver(system, self._job_label)
+        self.deliver(system, self._job_label, from_job=True)
         warning = getattr(system, "warning", "")
         if warning:
             # The status line keeps the summary, with the same numbers.
@@ -1075,7 +1176,20 @@ class BuilderPanel(QWidget):
         self.keeper.sync()
         self.say(message)
 
-    def deliver(self, system: System, label: str = ""):
+    def _may_replace(self) -> bool:
+        """Ask when the current molecule is not the one the job started from."""
+        now = _fingerprint(self.current_mol())
+        if now is None or now == self._job_source:
+            return True
+        answer = QMessageBox.question(
+            self,
+            TITLE,
+            f"The current molecule changed while the job was running "
+            f"({self._job_label}). Replace it with the result?",
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def deliver(self, system: System, label: str = "", from_job: bool = False):
         """The single output path for every tab."""
         n = system.n_atoms
         note = getattr(system, "note", "")
@@ -1111,6 +1225,9 @@ class BuilderPanel(QWidget):
                     + f". Wrote {path}. MoleditPy cannot open PDB/GRO by itself: "
                     "install the Large System Viewer plugin to view it."
                 )
+            return
+        if from_job and not self._may_replace():
+            self.say(f"{label}: the result was discarded.")
             return
         mol = to_rdkit(system)
         try:
@@ -1178,6 +1295,7 @@ class BuilderPanel(QWidget):
             "histidine": self.histidine_combo.currentData(),
             "remove_water": self.remove_water_check.isChecked(),
             "remove_other": self.remove_other_check.isChecked(),
+            "mse_as_met": self.mse_check.isChecked(),
         }
 
     def apply_settings(self, settings):
@@ -1206,6 +1324,7 @@ class BuilderPanel(QWidget):
             self.histidine_combo.setCurrentIndex(index)
         self.remove_water_check.setChecked(bool(s["remove_water"]))
         self.remove_other_check.setChecked(bool(s["remove_other"]))
+        self.mse_check.setChecked(bool(s["mse_as_met"]))
 
     def shutdown(self):
         self.settings.update(self.read_settings())

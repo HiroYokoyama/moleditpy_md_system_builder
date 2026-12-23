@@ -414,3 +414,77 @@ def test_cell_records_of_other_versions_are_refused(version):
         PeriodicCell.from_json(json.dumps(data))
     del data["version"]
     assert PeriodicCell.from_json(json.dumps(data)) is not None
+
+
+# -- molecules cut by the cell ------------------------------------------------
+
+
+def cut_water():
+    """A water whose oxygen was wrapped to the other side of a 20 A cell."""
+    cell = PeriodicCell.from_lengths([20, 20, 20])
+    system = water()
+    system.xyz = system.xyz + [-0.3, 10, 10]
+    system.cell = cell
+    wrapped = celltools.wrap_atoms(system)
+    assert np.ptp(wrapped.xyz[:, 0]) > 15
+    return wrapped
+
+
+def test_supercell_of_atom_wrapped_molecules_keeps_them_whole():
+    out = celltools.supercell(cut_water(), (2, 1, 1))
+    assert out.n_molecules == 2
+    assert max(bond_lengths(out)) < 1.1
+
+
+def test_whole_leaves_a_bonded_network_alone():
+    chain = System(
+        ["C"] * 4,
+        [[0.5, 5, 5], [2.0, 5, 5], [3.5, 5, 5], [5.0, 5, 5]],
+        [(0, 1, 1.0), (1, 2, 1.0), (2, 3, 1.0), (3, 0, 1.0)],
+        cell=PeriodicCell.from_lengths([6, 10, 10]),
+    )
+    assert np.allclose(celltools.whole(chain).xyz, chain.xyz)
+    assert not celltools.overlapping_molecules(chain, chain.cell, 2.0)
+
+
+def test_own_images_are_found_in_a_cell_that_is_too_small():
+    rod = np.array([[1.5 * k, 5.0, 5.0] for k in range(20)])
+    long_cell = PeriodicCell.from_lengths([31, 10, 10])
+    assert not celltools.touches_own_image(rod, long_cell, 2.0)
+    for length in (30, 20, 8):
+        cell = PeriodicCell.from_lengths([length, 10, 10])
+        assert celltools.touches_own_image(rod, cell, 2.0)
+        open_cell = PeriodicCell(cell.lattice, pbc=(False, True, True))
+        assert not celltools.touches_own_image(rod, open_cell, 2.0)
+    # In a skewed cell the image that is hit is not along one vector only.
+    skewed = PeriodicCell([[12, 0, 0], [0, 40, 0], [18.5, 0, 6]])
+    assert celltools.touches_own_image(rod, skewed, 2.0)
+
+
+def test_pack_refuses_a_molecule_longer_than_the_cell():
+    xyz = np.array([[1.5 * k, 0.0, 0.0] for k in range(20)])
+    rod = System(["C"] * 20, xyz, [(k, k + 1, 1.0) for k in range(19)])
+    component = packing.Component(rod, 1, "ROD")
+    cell = PeriodicCell.from_lengths([10, 10, 10])
+    with pytest.raises(packing.PackingError, match="does not fit into the cell"):
+        packing.pack(cell, [component], tolerance=6.0, seed=1, max_attempts=50)
+    roomy = PeriodicCell.from_lengths([32, 32, 32])
+    assert packing.pack(roomy, [component], seed=1).placed == [1]
+
+
+# -- residue numbers and atom names --------------------------------------------
+
+
+def test_the_first_part_keeps_its_residue_numbers():
+    protein = System(["C", "C"], [[0, 0, 0], [1.5, 0, 0]], [(0, 1, 1.0)], resnums=[27, 28])
+    out = concatenate([protein, water(), water()])
+    assert out.resnums.tolist() == [27, 28, 29, 29, 29, 30, 30, 30]
+    negative = System(["C"], [[0, 0, 0]], resnums=[-3])
+    assert concatenate([negative, water()]).resnums.tolist() == [1, 2, 2, 2]
+
+
+def test_atom_names_of_a_large_molecule_are_unique():
+    names = System(["H"] * 5000 + ["Cl"] * 200, np.zeros((5200, 3))).atom_names
+    assert len(set(names)) == 5200
+    assert max(len(name) for name in names) == 4
+    assert names[:2] == ["H1", "H2"] and names[998] == "H999"
