@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.3.8 — 2026-12-23
+
+### Wrong results
+
+- Supercell, Set cell, Solvate and Pack with a fixed solute broke molecules that
+  "Wrap atoms" had cut at the faces of the old cell: their halves ended up in
+  different places of the larger cell and Unwrap could not join them again.
+  They are made whole first now. Rebuild supercells and boxes made from
+  atom-wrapped structures.
+- Prepare Protein put charged chain ends on top of a peptide bond when the
+  neighbour was a modified residue (MSE, SEP, a glycan). It stops now and names
+  both residues. NH2 is read as the amide cap NHE, and a new option (off by
+  default) reads selenomethionine (MSE) as methionine. Prepare proteins with
+  modified residues again.
+- Prepare Protein took ions from a PDB file as neutral, so Solvate added the
+  wrong number of counter-ions. One-atom ions without a charge get their usual
+  one (Ca2+, Zn2+, Cl-), and the report lists them and every other kept group
+  whose charge was taken as 0. Prepare and solvate again when the protein came
+  with metal ions or charged ligands.
+- Set cell, Solvate and Pack accepted a box smaller than the molecule, which then
+  overlapped its own periodic images. Pack stops for a component that cannot
+  fit; for the current molecule a question appears. Check systems built with
+  explicit lengths.
+- Convert to an orthorhombic cell could give atoms the coordinates of others when
+  the atoms of a molecule did not follow each other.
+- Crystal waters kept by Prepare Protein stayed oxygen atoms without a word. They
+  get their hydrogens now, and the report counts them.
+- One atom without residue data (a hydrogen added by another tool) dropped the
+  residue names of the whole structure. It joins the residue it is bonded to.
+- A component without hydrogens (a MOL or PDB file of heavy atoms) is reported:
+  its mass, and so the count from a density, is too low.
+- A cell read with "Read current cell" lost the direction of its vectors and its
+  corner on Set cell. The vectors are used when lengths and angles do not suffice.
+
+### Fixed
+
+- The result of a job no longer replaces a molecule that was changed or opened
+  while it ran: a question appears. Closing the document cancels the job.
+- GRO files of strongly skewed cells are written with the reduced box vectors that
+  GROMACS requires. The cell is an equivalent one, the coordinates are the same.
+- The solute, or the first molecule of a supercell, keeps its residue numbers
+  instead of restarting at 1. Numbers below 1 are still shifted.
+- Atom names no longer repeat in molecules with 1000 or more atoms of an element.
+
 ## 0.3.7 — 2026-12-23
 
 - Solvate with a molecule other than water reaches the density asked for, or
