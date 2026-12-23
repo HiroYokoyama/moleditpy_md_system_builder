@@ -182,7 +182,12 @@ Packmol-like random packing, written in numpy:
   0.97-1.00 g/cm3. The box was generated for this plugin by
   [`tools/generate_water_box.py`](tools/generate_water_box.py) (rigid TIP3P Monte Carlo,
   first O-O peak at 2.75 Angstrom); no third-party coordinates are shipped.
-- Or any molecule (SMILES) at a given density through the packing core.
+- Or any molecule (SMILES) at a given density through the packing core. Solvent molecules
+  are kept 2.0 Angstrom apart, or 1.6 Angstrom when the density cannot be reached
+  otherwise, so minimise the box first. The result line gives the count and density
+  requested and reached. Small molecules such as methanol, acetonitrile or benzene reach
+  their liquid density; bulky or long ones (THF, hexane) stay 10 to 30 % below it, and a
+  warning says so: bring such a box to its density with NPT.
 - Solvent within a cutoff of the solute is removed (default 2.4 Angstrom).
 - Ions: Na+/Cl- or K+/Cl- to neutralise the solute's formal charge and/or reach a salt
   concentration (pairs = concentration x waters / 55.3). Ions replace randomly chosen waters

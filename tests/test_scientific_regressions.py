@@ -39,7 +39,7 @@ def test_pack_solvent_with_solute_does_not_crash():
         resnames=["SOL"] * 3,
     )
     solute = System(["C"], np.array([[10.0, 10.0, 10.0]]), [], resnames=["LIG"])
-    out = solvate.pack_solvent(cell, water, density=0.05, solute=solute, seed=0)
+    out, _report = solvate.pack_solvent(cell, water, density=0.05, solute=solute, seed=0)
     assert out.n_molecules > 0
 
 

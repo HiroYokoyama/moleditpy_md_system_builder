@@ -826,6 +826,7 @@ class BuilderPanel(QWidget):
         density = self.solvent_density.value()
 
         def job(progress, cancelled):
+            warning = ""
             if water:
                 waters = solvate.tile_water(
                     cell, solute, cutoff, progress=progress, cancelled=cancelled
@@ -838,7 +839,7 @@ class BuilderPanel(QWidget):
                 )
                 note = f"{waters.n_molecules - plan.n_cation - plan.n_anion} waters, {plan.describe()}"
             else:
-                body = solvate.pack_solvent(
+                body, report = solvate.pack_solvent(
                     cell,
                     solvent,
                     density,
@@ -849,12 +850,14 @@ class BuilderPanel(QWidget):
                     progress=progress,
                     cancelled=cancelled,
                 )
-                note = f"{body.n_molecules} solvent molecules"
+                note = report.describe()
+                warning = report.warning()
             parts = [solute] if solute is not None else []
             from .system import concatenate
 
             result = concatenate(parts + [body], cell=cell.copy())
             result.note = note
+            result.warning = warning
             return result
 
         self.start_job("Solvating", job)
@@ -1026,6 +1029,10 @@ class BuilderPanel(QWidget):
         if lines:
             self.protein_report.setText("\n".join(lines))
         self.deliver(system, self._job_label)
+        warning = getattr(system, "warning", "")
+        if warning:
+            # The status line keeps the summary, with the same numbers.
+            QMessageBox.warning(self, TITLE, warning)
 
     def _on_failed(self, message):
         self._job_done()

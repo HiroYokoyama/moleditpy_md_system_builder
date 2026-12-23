@@ -11,6 +11,7 @@ import numpy as np
 
 from .cellmeta import PeriodicCell
 from .packing import (
+    AVOGADRO_A3,
     Cancelled,
     CellGrid,
     Component,
@@ -29,6 +30,11 @@ ION_TABLE = {
 }
 SALTS = {"NaCl": ("Na+", "Cl-"), "KCl": ("K+", "Cl-")}
 WATER_PER_LITRE = 55.345  # mol/L of water at 298 K, 0.997 g/cm3
+# Closest atoms of two packed solvent molecules (A), hydrogens included: the first value
+# that gives the density is used. Random insertion stops far below a liquid's density at
+# larger distances; the second one is shorter than a hydrogen bond.
+SOLVENT_TOLERANCES = (2.0, 1.6)
+LOW_DENSITY = 0.95  # below this fraction of the requested density the user is warned
 
 
 def water_template() -> System:
@@ -129,44 +135,99 @@ def tile_water(
     )
 
 
+@dataclass
+class SolventReport:
+    """What :func:`pack_solvent` was asked for and what it reached.
+
+    The densities (g/cm3) refer to the volume the solute leaves free.
+    """
+
+    name: str
+    requested: int
+    placed: int
+    requested_density: float
+    density: float
+    tolerance: float
+
+    @property
+    def is_low(self) -> bool:
+        return self.placed < LOW_DENSITY * self.requested or self.placed == 0
+
+    def describe(self) -> str:
+        return (
+            f"placed {self.placed} of {self.requested} {self.name}, "
+            f"{self.density:.3f} of {self.requested_density:.3f} g/cm3, "
+            f"at least {self.tolerance:.1f} A apart"
+        )
+
+    def warning(self) -> str:
+        """Text for the user when the box is clearly too thin, else empty."""
+        if not self.is_low:
+            return ""
+        if self.placed == 0:
+            return (
+                f"No {self.name} molecule was placed ({self.requested} requested): "
+                "the box is too small or too full."
+            )
+        return (
+            f"Only {self.placed} of {self.requested} {self.name} molecules fitted: the "
+            f"density is {self.density:.3f} g/cm3 instead of "
+            f"{self.requested_density:.3f} g/cm3 "
+            f"({100 * self.placed / self.requested:.0f} %). Random packing cannot fill "
+            "the box further. Minimise it and run NPT until the density is steady "
+            "before any NVT run."
+        )
+
+
 def pack_solvent(
     cell: PeriodicCell,
     solvent: System,
     density: float,
     solute: System | None = None,
-    tolerance: float = 2.0,
+    tolerance: float = 2.4,
     seed: int | None = None,
     max_attempts: int = 2000,
     name: str = "SOL",
     progress=None,
     cancelled=None,
-) -> System:
+) -> tuple[System, SolventReport]:
     """Any solvent molecule at ``density`` g/cm3 through the packing core.
 
-    The count fills the volume the solute leaves free; molecules that do not fit
-    after the retry limit are dropped rather than failing, and the result reports
-    the count actually placed.
+    The count fills the volume the solute leaves free.  ``tolerance`` is the distance
+    kept from the solute; solvent molecules may come closer to each other
+    (``SOLVENT_TOLERANCES``, or ``tolerance`` if that is smaller).  Molecules that do
+    not fit after the retry limit are dropped rather than failing: the report holds the
+    count and density requested and reached.
     """
     volume = free_volume(cell, solute)
     count = count_for_density(density, volume, solvent.total_mass())
     comp = Component(solvent, count, name)
-    result = pack(
-        cell,
-        [comp],
-        tolerance=tolerance,
-        seed=seed,
-        fixed=solute,
-        centre_fixed=False,
-        max_attempts=max_attempts,
-        progress=progress,
-        cancelled=cancelled,
-        allow_partial=True,
+    for between in dict.fromkeys(min(t, tolerance) for t in SOLVENT_TOLERANCES):
+        result = pack(
+            cell,
+            [comp],
+            tolerance=between,
+            seed=seed,
+            fixed=solute,
+            centre_fixed=False,
+            max_attempts=max_attempts,
+            progress=progress,
+            cancelled=cancelled,
+            allow_partial=True,
+            fixed_tolerance=tolerance,
+        )
+        placed = result.placed[0]
+        if placed == count:
+            break
+    reached = (
+        placed * solvent.total_mass() / (volume * AVOGADRO_A3) if volume > 0 else 0.0
     )
+    report = SolventReport(name, count, placed, density, reached, between)
     system = result.system
     if solute is not None and solute.n_atoms:
         system = system.subset(range(solute.n_atoms, system.n_atoms))
     system.cell = cell.copy()
-    return system
+    return system, report
 
 
 @dataclass

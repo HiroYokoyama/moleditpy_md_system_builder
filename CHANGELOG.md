@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.3.7 — 2026-12-23
+
+- Solvate with a molecule other than water reaches the density asked for, or
+  says that it does not. The distance kept from the solute (2.4 Angstrom) was
+  also kept between solvent molecules, hydrogens included, so random packing
+  stopped early: a methanol box at the tab's own values held about 60 % of the
+  molecules, and only the number placed was shown. Rebuild such boxes, or check
+  their density; boxes that went through NPT until the density was steady are
+  not affected. Water boxes were never affected.
+- The result line now gives the count and the density requested and reached,
+  and a warning appears below 95 % of the density.
+
 ## 0.3.6 — 2026-12-23
 
 - A crystal or supercell that an input generator shows in the 3D view now
