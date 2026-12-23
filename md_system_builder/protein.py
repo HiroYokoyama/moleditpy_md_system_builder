@@ -13,7 +13,10 @@ template (protein_templates.py):
 - heavy atoms missing from a residue are added in the template's local geometry and
   reported (check them: the side chain conformation is the template's);
 - crystal waters can be removed, and so can other groups (ions, ligands, additives);
-  kept groups stay as they are.
+  kept waters get their hydrogens, ions without a charge their usual one, and other
+  kept groups stay as they are;
+- a kept group bonded to the protein (a modified residue, a glycan) is an error, because
+  the templates cannot describe the residue it is bonded to.
 
 Each new atom is placed from its bonded neighbour and two more placed atoms: the
 template's three points are fitted onto the actual ones and the template position of
@@ -39,6 +42,7 @@ BASE = {
     "HSE": "HIE", "HSP": "HIP", "HYP": "HYP", "ILE": "ILE", "LEU": "LEU", "LYS": "LYS",
     "LYN": "LYN", "MET": "MET", "PHE": "PHE", "PRO": "PRO", "SER": "SER", "THR": "THR",
     "TRP": "TRP", "TYR": "TYR", "VAL": "VAL", "ACE": "ACE", "NME": "NME", "NHE": "NHE",
+    "NH2": "NHE",
 }  # fmt: skip
 CAPS = {"ACE", "NME", "NHE"}
 WATER_NAMES = {"HOH", "WAT", "SOL", "H2O", "TIP3", "TIP", "DOD", "T3P"}
@@ -73,6 +77,24 @@ FORMAL = {
     "LYS": {"NZ": 1},
     "CYM": {"SG": -1},
 }
+#: Usual charges of ions, by the residue names of the PDB, else by element.
+ION_RESIDUE_CHARGES = {
+    "FE2": 2, "FE": 3, "CU1": 1, "CU": 2, "MN3": 3, "3CO": 3, "3NI": 3, "EU3": 3,
+    "EU": 2, "YB2": 2, "CE": 3, "PT4": 4, "AU3": 3, "AU": 1,
+}  # fmt: skip
+ION_CHARGES = {
+    "Li": 1, "Na": 1, "K": 1, "Rb": 1, "Cs": 1, "Ag": 1, "Tl": 1,
+    "Mg": 2, "Ca": 2, "Sr": 2, "Ba": 2, "Zn": 2, "Cd": 2, "Mn": 2, "Co": 2, "Ni": 2,
+    "Hg": 2, "Pb": 2, "Pd": 2, "Pt": 2,
+    "Al": 3, "Cr": 3, "Ga": 3, "In": 3, "Y": 3, "La": 3, "Pr": 3, "Nd": 3, "Sm": 3, "Gd": 3,
+    "Tb": 3, "Dy": 3, "Ho": 3, "Er": 3, "Tm": 3, "Yb": 3, "Lu": 3,
+    "F": -1, "Cl": -1, "Br": -1, "I": -1,
+}  # fmt: skip
+NOBLE_GASES = {"He", "Ne", "Ar", "Kr", "Xe", "Rn"}
+#: Elements that form the covalent bonds of modified residues, ligands and glycans.
+COVALENT = {"C", "N", "O", "S", "P", "Se", "B", "Si"}
+WATER_OH = 0.9572  # A (TIP3P)
+WATER_HOH = np.radians(104.52)
 SS_DISTANCE = 2.5  # A
 PEPTIDE_DISTANCE = 2.0  # A, C(i)-N(i+1) longer than this is a chain break
 AMIDE_NH = 1.01  # A
@@ -94,6 +116,10 @@ class Report:
     removed_water: int = 0
     removed_other: list[str] = field(default_factory=list)
     other_groups: list[str] = field(default_factory=list)
+    ion_charges: list[str] = field(default_factory=list)
+    unknown_charges: list[str] = field(default_factory=list)
+    water_hydrogens: int = 0
+    selenomethionines: int = 0
     duplicates: int = 0
     net_charge: int = 0
 
@@ -142,6 +168,26 @@ class Report:
                 f"Kept as they are (need their own hydrogens and parameters): "
                 f"{', '.join(self.other_groups[:10])}"
                 + (" ..." if len(self.other_groups) > 10 else "")
+            )
+        if self.ion_charges:
+            out.append(
+                "Usual charges given to ions that had none: "
+                f"{', '.join(self.ion_charges)}."
+            )
+        if self.unknown_charges:
+            out.append(
+                f"Charge taken as 0, check: {', '.join(self.unknown_charges[:10])}"
+                + (" ..." if len(self.unknown_charges) > 10 else "")
+                + ". Counter-ions follow the net charge."
+            )
+        if self.water_hydrogens:
+            out.append(
+                f"Hydrogens added to {self.water_hydrogens} crystal waters that had "
+                "none (positions away from the neighbours, minimise them)."
+            )
+        if self.selenomethionines:
+            out.append(
+                f"{self.selenomethionines} selenomethionines (MSE) changed to MET."
             )
         return out
 
@@ -297,11 +343,96 @@ def _distance(a, b):
     return float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
 
 
-def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
+def _mse_as_met(system):
+    """(a copy with every selenomethionine as methionine, how many there were)."""
+    out = system.copy()
+    count = 0
+    for g in _residues(system):
+        if g.resname != "MSE":
+            continue
+        count += 1
+        for k in g.atoms:
+            out.resnames[k] = "MET"
+            if out.elements[k] == "Se":
+                out.elements[k] = "S"
+                out.atom_names[k] = "SD"
+    return out, count
+
+
+def _check_no_bonded_groups(system, groups, remove_other):
+    """Raise when a kept group is covalently bonded to an amino acid."""
+    group_of = {k: g for g in groups for k in g.atoms}
+    pairs = [(int(i), int(j)) for i, j, _order in system.bonds]
+    for a, b in zip(groups, groups[1:]):  # noqa: RUF007 - MoleditPy supports Python 3.9
+        # The peptide bond counts even when the file or its reader gave no bonds.
+        if a.chain == b.chain and (a.resname in BASE) != (b.resname in BASE):
+            names_a = {system.atom_names[k].strip().upper(): k for k in a.atoms}
+            names_b = {system.atom_names[k].strip().upper(): k for k in b.atoms}
+            c, n = names_a.get("C"), names_b.get("N")
+            if (
+                c is not None
+                and n is not None
+                and _distance(system.xyz[c], system.xyz[n]) <= PEPTIDE_DISTANCE
+            ):
+                pairs.append((c, n))
+    for i, j in pairs:
+        a, b = group_of[i], group_of[j]
+        if (a.resname in BASE) == (b.resname in BASE):
+            continue
+        if system.elements[i] not in COVALENT or system.elements[j] not in COVALENT:
+            continue
+        residue, other = (a, b) if a.resname in BASE else (b, a)
+        if remove_other or other.resname in WATER_NAMES:
+            continue
+        hint = (
+            "Check 'Read selenomethionine (MSE) as methionine'"
+            if other.resname == "MSE"
+            else "Change it to a standard residue, or remove it"
+        )
+        raise ProteinError(
+            f"{_label(other)} is bonded to {_label(residue)}, but only standard amino "
+            f"acids can be prepared: {_label(residue)} would lose or gain atoms at that "
+            f"bond. {hint} first."
+        )
+
+
+def _ion_charge(resname, element):
+    """The usual charge of a one-atom group, 0 for a noble gas, None when unknown."""
+    if element in NOBLE_GASES:
+        return 0
+    return ION_RESIDUE_CHARGES.get(resname.strip().upper(), ION_CHARGES.get(element))
+
+
+def _water_hydrogens(oxygen, others):
+    """Positions of two hydrogens: the orientation farthest from the ``others``."""
+    near = others[np.linalg.norm(others - oxygen, axis=1) < 5.0]
+    rng = np.random.default_rng(0)
+    best, best_distance = None, -1.0
+    for _ in range(60 if len(near) else 1):
+        u = rng.normal(size=3)
+        u /= np.linalg.norm(u)
+        v = np.cross(u, rng.normal(size=3))
+        v /= np.linalg.norm(v)
+        pair = oxygen + WATER_OH * np.array(
+            [u, np.cos(WATER_HOH) * u + np.sin(WATER_HOH) * v]
+        )
+        if len(near) == 0:
+            return pair
+        closest = np.linalg.norm(pair[:, None] - near[None], axis=2).min()
+        if closest > best_distance:
+            best, best_distance = pair, closest
+    return best
+
+
+def prepare(
+    system, histidine="HIE", remove_water=True, remove_other=False, mse_as_met=False
+):
     """(new System, Report). Raises ProteinError when a residue cannot be rebuilt."""
     if histidine not in HISTIDINES:
         raise ValueError(f"histidine must be one of {HISTIDINES}")
     report = Report()
+    if mse_as_met:
+        system, report.selenomethionines = _mse_as_met(system)
     groups = _residues(system)
     protein = [g for g in groups if g.resname in BASE]
     if not protein:
@@ -309,6 +440,7 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             "No amino-acid residues found. Open the protein from a PDB file (residue "
             "names are needed)."
         )
+    _check_no_bonded_groups(system, groups, remove_other)
     xyz = system.xyz
 
     # heavy atoms by Amber name; hydrogens only remembered for the histidine state
@@ -499,6 +631,9 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
 
     # everything else: waters (unless removed), ions, ligands, as they are
     others = [g for g in groups if g.resname not in BASE]
+    around = np.vstack(
+        [np.array(out_xyz).reshape(-1, 3)] + [xyz[g.atoms] for g in others]
+    )
     for g in others:
         if remove_water and g.resname in WATER_NAMES:
             report.removed_water += 1
@@ -508,6 +643,19 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             continue
         if g.resname not in WATER_NAMES:
             report.other_groups.append(_label(g))
+        charges = {k: int(system.charges[k]) for k in g.atoms}
+        if g.resname not in WATER_NAMES and not any(charges.values()):
+            usual = None
+            if len(g.atoms) == 1:
+                usual = _ion_charge(g.resname, system.elements[g.atoms[0]])
+            if usual:
+                charges[g.atoms[0]] = usual
+                report.ion_charges.append(f"{_label(g)} {usual:+d}")
+            elif usual is None:
+                report.unknown_charges.append(_label(g))
+        bare = g.resname in WATER_NAMES and all(
+            system.elements[k] == "O" for k in g.atoms
+        )
         for k in g.atoms:
             new_index[k] = len(out_el)
             out_el.append(system.elements[k])
@@ -516,9 +664,25 @@ def prepare(system, histidine="HIE", remove_water=True, remove_other=False):
             out_res.append(system.resnames[k])
             out_num.append(int(system.resnums[k]))
             out_chain.append(system.chains[k])
-            out_q.append(int(system.charges[k]))
+            out_q.append(charges[k])
             out_icode.append(system.icodes[k] if k < len(system.icodes) else "")
-            report.net_charge += int(system.charges[k])
+            report.net_charge += charges[k]
+            if not bare:
+                continue
+            distinct = np.linalg.norm(around - xyz[k], axis=1) > 1e-6
+            pair = _water_hydrogens(xyz[k], around[distinct])
+            around = np.vstack([around, pair])
+            report.water_hydrogens += 1
+            for name, position in zip(("H1", "H2"), pair):
+                bonds.append((new_index[k], len(out_el), 1.0))
+                out_el.append("H")
+                out_xyz.append(position)
+                out_names.append(name)
+                out_res.append(system.resnames[k])
+                out_num.append(int(system.resnums[k]))
+                out_chain.append(system.chains[k])
+                out_q.append(0)
+                out_icode.append(out_icode[new_index[k]])
     protein_atoms = {k for g in protein for k in g.atoms}
     for i, j, order in system.bonds:
         if i in protein_atoms and j in protein_atoms:

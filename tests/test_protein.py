@@ -198,3 +198,108 @@ def test_report_lines(peptide):
     _out, report = protein.prepare(peptide)
     text = " ".join(report.lines())
     assert "8 residues in 1 chain(s)" in text and "Disulfides: CYS2:A-CYS8:A" in text
+
+
+def _renamed(peptide, resnum, resname):
+    out = peptide.copy()
+    for k in range(out.n_atoms):
+        if int(out.resnums[k]) == resnum:
+            out.resnames[k] = resname
+    return out
+
+
+@pytest.mark.parametrize("with_bonds", [True, False])
+def test_a_modified_residue_in_the_chain_is_an_error(peptide, with_bonds):
+    modified = _renamed(peptide, 4, "XYZ")
+    if not with_bonds:
+        modified.bonds = []
+    with pytest.raises(protein.ProteinError, match="XYZ4:A is bonded to ASP3:A"):
+        protein.prepare(modified)
+    out, report = protein.prepare(modified, remove_other=True)
+    assert report.breaks == ["ASP3:A-HIS5:A"] and "XYZ" not in out.resnames
+
+
+def test_a_metal_bonded_to_the_protein_is_not_a_modified_residue(peptide):
+    ne2 = _atom(peptide, 5, "NE2")
+    system = System(
+        peptide.elements + ["Zn"],
+        np.vstack([peptide.xyz, peptide.xyz[ne2] + [0, 0, 2.0]]),
+        peptide.bonds + [(ne2, peptide.n_atoms, 1.0)],
+        resnames=peptide.resnames + ["ZN"],
+        resnums=np.append(peptide.resnums, 90),
+        atom_names=peptide.atom_names + ["ZN"],
+        chains=peptide.chains + ["A"],
+    )
+    out, report = protein.prepare(system)
+    assert report.ion_charges == ["ZN90:A +2"]
+    assert report.net_charge == 2 == int(out.charges.sum())
+
+
+def test_selenomethionine_can_be_read_as_methionine():
+    mol = Chem.AddHs(Chem.MolFromSequence("AMA"))
+    assert AllChem.EmbedMolecule(mol, randomSeed=3) == 0
+    system = from_rdkit(Chem.RemoveHs(mol))
+    system = _renamed(system, 2, "MSE")
+    k = system.atom_names.index("SD")
+    system.elements[k], system.atom_names[k] = "Se", "SE"
+    with pytest.raises(protein.ProteinError, match="Read selenomethionine"):
+        protein.prepare(system)
+    out, report = protein.prepare(system, mse_as_met=True)
+    assert out.resnames[_atom(out, 2, "SD")] == "MET"
+    assert "Se" not in out.elements and report.selenomethionines == 1
+    assert report.breaks == [] and report.chains == 1
+    assert "1 selenomethionines (MSE) changed to MET" in " ".join(report.lines())
+
+
+def test_nh2_is_the_amide_cap(peptide):
+    oxt = _atom(peptide, 8, "OXT")
+    capped = peptide.copy()
+    capped.elements[oxt], capped.atom_names[oxt] = "N", "N"
+    capped.resnames[oxt], capped.resnums[oxt] = "NH2", 9
+    out, report = protein.prepare(capped)
+    n = _atom(out, 9, "N")
+    assert out.resnames[n] == "NHE" and report.breaks == []
+    assert sum(n in (i, j) for i, j, _o in out.bonds) == 3
+    assert int(out.charges.sum()) == 1  # no COO- any more
+
+
+def test_kept_ions_get_their_charge_and_ligands_are_named(peptide):
+    from md_system_builder.system import concatenate
+
+    def group(element, resname, x, charge=0):
+        return System([element], [[x, 40, 0]], charges=[charge], resnames=[resname],
+                      atom_names=[element.upper()])  # fmt: skip
+
+    ligand = System(["C", "O"], [[60, 0, 0], [61.2, 0, 0]], [(0, 1, 2.0)],
+                    resnames=["LIG"] * 2)  # fmt: skip
+    full = concatenate(
+        [peptide, group("Ca", "CA", 0), group("Ca", "CA", 10), group("Fe", "FE2", 20),
+         group("Cl", "CL", 30), group("Fe", "FE", 40, 2), group("Xe", "XE", 50), ligand]
+    )  # fmt: skip
+    out, report = protein.prepare(full)
+    assert report.net_charge == 2 + 2 + 2 - 1 + 2 == int(out.charges.sum())
+    assert [text.split()[1] for text in report.ion_charges] == ["+2", "+2", "+2", "-1"]
+    assert [text[:3] for text in report.unknown_charges] == ["LIG"]
+    assert "Charge taken as 0, check: LIG" in " ".join(report.lines())
+
+
+def test_kept_crystal_waters_get_hydrogens(peptide):
+    from md_system_builder.system import concatenate
+
+    first = np.array([30.0, 0.0, 0.0])
+    waters = [
+        System(["O"], [first + [2.8 * k, 0, 0]], resnames=["HOH"], atom_names=["O"])
+        for k in range(3)
+    ]
+    out, report = protein.prepare(concatenate([peptide, *waters]), remove_water=False)
+    assert report.water_hydrogens == 3
+    water = out.subset([k for k in range(out.n_atoms) if out.resnames[k] == "HOH"])
+    assert water.elements == ["O", "H", "H"] * 3 and water.n_molecules == 3
+    assert water.atom_names[:3] == ["O", "H1", "H2"]
+    for m, atoms in enumerate(water.molecules()):
+        o, h1, h2 = water.xyz[atoms]
+        assert np.linalg.norm(h1 - o) == pytest.approx(0.9572, abs=1e-4)
+        assert np.linalg.norm(h2 - h1) == pytest.approx(1.5139, abs=1e-3)
+        others = np.delete(water.xyz, atoms, axis=0)
+        for h in (h1, h2):
+            assert np.linalg.norm(others - h, axis=1).min() > 1.6, m
