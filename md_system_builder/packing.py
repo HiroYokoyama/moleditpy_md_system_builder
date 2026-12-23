@@ -320,11 +320,13 @@ def pack(
     progress: Callable[[int, int], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
     allow_partial: bool = False,
+    fixed_tolerance: float | None = None,
 ) -> PackResult:
     """Place ``count`` copies of each component in ``cell``.
 
     ``fixed`` (optional) is kept rigid; with ``centre_fixed`` it is translated so its
-    geometric centre sits at the cell centre.  ``max_attempts`` is the number of
+    geometric centre sits at the cell centre.  ``fixed_tolerance`` is the distance kept
+    from it when that differs from ``tolerance``.  ``max_attempts`` is the number of
     random trials per molecule before giving up.  Raises :class:`PackingError` with
     a description of how far it got, unless ``allow_partial``.
     """
@@ -332,6 +334,7 @@ def pack(
         raise ValueError("The tolerance must be positive.")
     rng = np.random.default_rng(seed)
     grid = CellGrid(cell, tolerance)
+    fixed_grid = grid if fixed_tolerance is None else CellGrid(cell, fixed_tolerance)
     parts: list[System] = []
 
     if fixed is not None and fixed.n_atoms:
@@ -339,7 +342,7 @@ def pack(
         if centre_fixed:
             solute.xyz = solute.xyz - solute.xyz.mean(axis=0) + cell.centre
         solute.cell = None
-        grid.add(solute.xyz)
+        fixed_grid.add(solute.xyz)
         parts.append(solute)
 
     total = int(sum(c.count for c in components))
@@ -362,6 +365,8 @@ def pack(
                 if not comp.region.satisfied(xyz, cell):
                     continue
                 if grid.clashes(xyz):
+                    continue
+                if fixed_grid is not grid and fixed_grid.clashes(xyz):
                     continue
                 grid.add(xyz)
                 copy = tpl.copy()
